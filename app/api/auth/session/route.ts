@@ -1,45 +1,36 @@
-import { NextResponse } from 'next/server';
-import { cookies } from 'next/headers';
-import { mySqlDb } from '@/lib/mysql-db';
+import { NextRequest, NextResponse } from 'next/server';
+import {
+  getAuthenticatedUser,
+  LEGACY_COOKIE_NAME,
+  sanitizeErrorForClient,
+  SESSION_COOKIE_NAME,
+} from '@/lib/server-auth';
 
 export const dynamic = 'force-dynamic';
 
-export async function GET() {
+export async function GET(req: NextRequest) {
   try {
-    const cookieStore = await cookies();
-    const sessionCookie = cookieStore.get('tpmd_session_username');
-    const username = sessionCookie?.value;
+    const user = await getAuthenticatedUser(req);
 
-    if (!username) {
-      return NextResponse.json({ authenticated: false, user: null });
-    }
-
-    const users = await mySqlDb.getUsers();
-    const user = users?.find(
-      (u: any) => u.username.toLowerCase() === username.toLowerCase()
-    );
-
-    if (!user || user.is_active === false || user.isActive === false) {
-      return NextResponse.json({ authenticated: false, user: null });
+    if (!user) {
+      const res = NextResponse.json({ authenticated: false, user: null });
+      if (req.cookies.get(SESSION_COOKIE_NAME)) {
+        res.cookies.delete(SESSION_COOKIE_NAME);
+      }
+      if (req.cookies.get(LEGACY_COOKIE_NAME)) {
+        res.cookies.delete(LEGACY_COOKIE_NAME);
+      }
+      return res;
     }
 
     return NextResponse.json({
       authenticated: true,
-      user: {
-        id: user.id,
-        username: user.username,
-        namaLengkap: user.nama_lengkap || user.namaLengkap,
-        role: user.role,
-        nip: user.nip,
-        kdFaskes: user.kd_faskes || user.kdFaskes,
-        isActive: user.is_active ?? user.isActive ?? true,
-        mustChangePassword: user.must_change_password ?? user.mustChangePassword ?? false,
-      },
+      user,
       source: 'MYSQL',
     });
-  } catch (error: any) {
+  } catch (error: unknown) {
     return NextResponse.json(
-      { authenticated: false, error: error.message || 'Error checking session' },
+      { authenticated: false, error: sanitizeErrorForClient(error, 'Gagal memeriksa sesi') },
       { status: 500 }
     );
   }

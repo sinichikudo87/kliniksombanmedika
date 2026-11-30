@@ -13,6 +13,7 @@ import { DEFAULT_BPJS_CONFIG, getBpjsHeaders, resolveBpjsBaseUrlForEnv } from '.
 import { calculateEstimatedWaitTime } from './queue-estimator';
 import { speakIndonesianQueue } from './tts-announcer';
 import { encryptData } from './encrypted-db';
+import { useAuth } from './auth-context';
 
 export interface BpjsSyncItemResult {
   type: 'ANTREAN' | 'PCARE';
@@ -82,7 +83,10 @@ interface QueueContextType {
   cancelQueue: (id: string) => Promise<void>;
   transferToPharmacy: (id: string) => Promise<QueueItem>;
   updateBpjsConfig: (newConfig: Partial<BpjsBridgingConfig>) => void;
-  testBridgingPing: (customConfig?: Partial<BpjsBridgingConfig>) => Promise<{ success: boolean; isWhitelisted?: boolean; latencyMs: number; message?: string; details?: any; raw?: any; syncResult?: BpjsSyncResult | null }>;
+  testBridgingPing: (
+    customConfig?: Partial<BpjsBridgingConfig>,
+    pingOptions?: { baseUrlOverride?: string }
+  ) => Promise<{ success: boolean; isWhitelisted?: boolean; latencyMs: number; message?: string; details?: any; raw?: any; syncResult?: BpjsSyncResult | null }>;
   switchBpjsEnvironment: (targetEnv: 'tester' | 'production') => Promise<{ success: boolean; isWhitelisted?: boolean; latencyMs: number; message?: string; details?: any; raw?: any; baseUrl: string; environment: 'tester' | 'production'; syncResult?: BpjsSyncResult | null }>;
   addSecurityLog: (action: AuditSecurityLog['action'], details: string, status?: 'SUCCESS' | 'DENIED') => void;
   refreshFromDb: () => Promise<void>;
@@ -99,6 +103,7 @@ const EMPTY_PENDING_SUMMARY: PendingBpjsSummary = {
 };
 
 export const QueueProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
+  const { isAuthenticated } = useAuth();
   const [queues, setQueues] = useState<QueueItem[]>([]);
   const [patients, setPatients] = useState<Patient[]>([]);
   const [poliList, setPoliList] = useState<PoliInfo[]>([]);
@@ -117,6 +122,7 @@ export const QueueProvider: React.FC<{ children: ReactNode }> = ({ children }) =
   const autoUploadOnConnectRef = React.useRef(true);
   const prevOnlineStateRef = React.useRef<boolean>(false);
   const bpjsConfigRef = React.useRef<BpjsBridgingConfig>(DEFAULT_BPJS_CONFIG);
+  const isAuthenticatedRef = React.useRef<boolean>(isAuthenticated);
 
   const setAutoUploadOnConnect = (val: boolean) => {
     autoUploadOnConnectRef.current = val;
@@ -127,11 +133,19 @@ export const QueueProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     bpjsConfigRef.current = bpjsConfig;
   }, [bpjsConfig]);
 
-  // Synchronize state exclusively with MySQL Server Database on mount and live polling
+  useEffect(() => {
+    isAuthenticatedRef.current = isAuthenticated;
+    if (!isAuthenticated) {
+      hasAutoCheckedPingRef.current = false;
+    }
+  }, [isAuthenticated]);
+
+  // Synchronize state with MySQL Server Database on mount, auth transitions, and live polling
   useEffect(() => {
     let isMounted = true;
 
     const fetchPendingStatusInternal = async () => {
+      if (!isAuthenticatedRef.current) return;
       try {
         const res = await fetch('/api/bpjs', {
           method: 'POST',
@@ -165,7 +179,13 @@ export const QueueProvider: React.FC<{ children: ReactNode }> = ({ children }) =
             action: 'sync_pending_bpjs',
             consId: cfg.consId,
             secretKey: cfg.secretKey,
-            userKey: cfg.userKey,
+            userKey: cfg.userKeyAntrol || cfg.userKey,
+            consIdPcare: cfg.consIdPcare,
+            secretKeyPcare: cfg.secretKeyPcare,
+            userKeyPcare: cfg.userKeyPcare,
+            consIdAntrol: cfg.consIdAntrol,
+            secretKeyAntrol: cfg.secretKeyAntrol,
+            userKeyAntrol: cfg.userKeyAntrol || cfg.userKey,
             kdFaskes: cfg.kdFaskes,
             userPcareDev: cfg.userPcareDev,
             passPcareDev: cfg.passPcareDev,
@@ -203,7 +223,7 @@ export const QueueProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     };
 
     const verifyInitialBpjsConnectivity = async (cfg: BpjsBridgingConfig) => {
-      if (hasAutoCheckedPingRef.current || !cfg?.consId || !cfg?.secretKey || !cfg?.userKey) return;
+      if (!isAuthenticatedRef.current || hasAutoCheckedPingRef.current) return;
       hasAutoCheckedPingRef.current = true;
       try {
         const res = await fetch('/api/bpjs', {
@@ -213,7 +233,13 @@ export const QueueProvider: React.FC<{ children: ReactNode }> = ({ children }) =
             action: 'ping',
             consId: cfg.consId,
             secretKey: cfg.secretKey,
-            userKey: cfg.userKey,
+            userKey: cfg.userKeyAntrol || cfg.userKey,
+            consIdPcare: cfg.consIdPcare,
+            secretKeyPcare: cfg.secretKeyPcare,
+            userKeyPcare: cfg.userKeyPcare,
+            consIdAntrol: cfg.consIdAntrol,
+            secretKeyAntrol: cfg.secretKeyAntrol,
+            userKeyAntrol: cfg.userKeyAntrol || cfg.userKey,
             kdFaskes: cfg.kdFaskes,
             userPcareDev: cfg.userPcareDev,
             passPcareDev: cfg.passPcareDev,
@@ -250,9 +276,9 @@ export const QueueProvider: React.FC<{ children: ReactNode }> = ({ children }) =
             if (json.data.config) {
               setBpjsConfig(json.data.config);
               prevOnlineStateRef.current = Boolean(json.data.config.isOnline);
-              verifyInitialBpjsConnectivity(json.data.config);
-            } else {
-              verifyInitialBpjsConnectivity(DEFAULT_BPJS_CONFIG);
+              if (isAuthenticatedRef.current) {
+                verifyInitialBpjsConnectivity(json.data.config);
+              }
             }
             if (Array.isArray(json.data.securityLogs)) setSecurityLogs(json.data.securityLogs);
             if (Array.isArray(json.data.bridgingLogs)) setBridgingLogs(json.data.bridgingLogs);
@@ -266,12 +292,14 @@ export const QueueProvider: React.FC<{ children: ReactNode }> = ({ children }) =
           }
         }
       } catch {
-        verifyInitialBpjsConnectivity(DEFAULT_BPJS_CONFIG);
+        // Keep current cached state when unreachable
       }
     };
 
     fetchServerDb();
-    fetchPendingStatusInternal();
+    if (isAuthenticated) {
+      fetchPendingStatusInternal();
+    }
     const syncInterval = setInterval(fetchServerDb, 3500);
     const pendingInterval = setInterval(fetchPendingStatusInternal, 10000);
 
@@ -280,7 +308,7 @@ export const QueueProvider: React.FC<{ children: ReactNode }> = ({ children }) =
       clearInterval(syncInterval);
       clearInterval(pendingInterval);
     };
-  }, []);
+  }, [isAuthenticated]);
 
   // Recalculate dynamic wait times periodically
   useEffect(() => {
@@ -319,6 +347,8 @@ export const QueueProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     };
     setSecurityLogs((prev) => [log, ...prev].slice(0, 50));
 
+    if (!isAuthenticatedRef.current) return;
+
     fetch('/api/db', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -332,6 +362,8 @@ export const QueueProvider: React.FC<{ children: ReactNode }> = ({ children }) =
       ...logData,
     };
     setBridgingLogs((prev) => [log, ...prev].slice(0, 50));
+
+    if (!isAuthenticatedRef.current) return;
 
     fetch('/api/db', {
       method: 'POST',
@@ -374,7 +406,13 @@ export const QueueProvider: React.FC<{ children: ReactNode }> = ({ children }) =
           action: endpoint === '/antrean/batal' ? 'antrean_batal' : endpoint === '/antrean/add' ? 'antrean_add' : 'antrean_updatewaktu',
           consId: bpjsConfig.consId,
           secretKey: bpjsConfig.secretKey,
-          userKey: bpjsConfig.userKey,
+          userKey: bpjsConfig.userKeyAntrol || bpjsConfig.userKey,
+          consIdPcare: bpjsConfig.consIdPcare,
+          secretKeyPcare: bpjsConfig.secretKeyPcare,
+          userKeyPcare: bpjsConfig.userKeyPcare,
+          consIdAntrol: bpjsConfig.consIdAntrol,
+          secretKeyAntrol: bpjsConfig.secretKeyAntrol,
+          userKeyAntrol: bpjsConfig.userKeyAntrol || bpjsConfig.userKey,
           kdFaskes: bpjsConfig.kdFaskes,
           baseUrl: bpjsConfig.baseUrl,
           environment: bpjsConfig.environment,
@@ -388,7 +426,7 @@ export const QueueProvider: React.FC<{ children: ReactNode }> = ({ children }) =
         timestamp: new Date().toISOString(),
         endpoint,
         method: 'POST',
-        requestHeader: headers,
+        requestHeader: json.headers || headers,
         requestPayload,
         responseStatus: Number.isNaN(metaCode) ? res.status : metaCode,
         responsePayload: json,
@@ -896,7 +934,13 @@ export const QueueProvider: React.FC<{ children: ReactNode }> = ({ children }) =
           action: 'sync_pending_bpjs',
           consId: activeCfg.consId,
           secretKey: activeCfg.secretKey,
-          userKey: activeCfg.userKey,
+          userKey: activeCfg.userKeyAntrol || activeCfg.userKey,
+          consIdPcare: activeCfg.consIdPcare,
+          secretKeyPcare: activeCfg.secretKeyPcare,
+          userKeyPcare: activeCfg.userKeyPcare,
+          consIdAntrol: activeCfg.consIdAntrol,
+          secretKeyAntrol: activeCfg.secretKeyAntrol,
+          userKeyAntrol: activeCfg.userKeyAntrol || activeCfg.userKey,
           kdFaskes: activeCfg.kdFaskes,
           userPcareDev: activeCfg.userPcareDev,
           passPcareDev: activeCfg.passPcareDev,
@@ -958,15 +1002,20 @@ export const QueueProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     }
   };
 
-  const testBridgingPing = async (customConfig?: Partial<BpjsBridgingConfig>) => {
+  const testBridgingPing = async (
+    customConfig?: Partial<BpjsBridgingConfig>,
+    pingOptions?: { baseUrlOverride?: string }
+  ) => {
     const activeCfg = { ...bpjsConfig, ...customConfig };
-    if (!activeCfg.baseUrl) {
-      activeCfg.baseUrl = activeCfg.environment === 'production'
+    const effectiveBaseUrl =
+      pingOptions?.baseUrlOverride ||
+      activeCfg.baseUrl ||
+      (activeCfg.environment === 'production'
         ? 'https://apijkn.bpjs-kesehatan.go.id/antreanfktp'
-        : 'https://apijkn-dev.bpjs-kesehatan.go.id/antreanfktp_dev';
-    }
+        : 'https://apijkn-dev.bpjs-kesehatan.go.id/antreanfktp_dev');
+    const targetService: 'pcare' | 'antrol' = effectiveBaseUrl.includes('pcare') ? 'pcare' : 'antrol';
     const start = performance.now();
-    const headers = await getBpjsHeaders(activeCfg);
+    const headers = await getBpjsHeaders(activeCfg, targetService);
 
     try {
       const res = await fetch('/api/bpjs', {
@@ -976,11 +1025,17 @@ export const QueueProvider: React.FC<{ children: ReactNode }> = ({ children }) =
           action: 'ping',
           consId: activeCfg.consId,
           secretKey: activeCfg.secretKey,
-          userKey: activeCfg.userKey,
+          userKey: activeCfg.userKeyAntrol || activeCfg.userKey,
+          consIdPcare: activeCfg.consIdPcare,
+          secretKeyPcare: activeCfg.secretKeyPcare,
+          userKeyPcare: activeCfg.userKeyPcare,
+          consIdAntrol: activeCfg.consIdAntrol,
+          secretKeyAntrol: activeCfg.secretKeyAntrol,
+          userKeyAntrol: activeCfg.userKeyAntrol || activeCfg.userKey,
           kdFaskes: activeCfg.kdFaskes,
           userPcareDev: activeCfg.userPcareDev,
           passPcareDev: activeCfg.passPcareDev,
-          baseUrl: activeCfg.baseUrl,
+          baseUrl: effectiveBaseUrl,
           environment: activeCfg.environment,
         }),
       });
@@ -994,16 +1049,19 @@ export const QueueProvider: React.FC<{ children: ReactNode }> = ({ children }) =
 
       addBridgingLog({
         timestamp: new Date().toISOString(),
-        endpoint: `${activeCfg.baseUrl} (Ping BPJS)`,
+        endpoint: `${effectiveBaseUrl} (Ping ${targetService.toUpperCase()})`,
         method: 'GET',
-        requestHeader: headers,
+        requestHeader: json.headers || headers,
         responseStatus: meta.code || res.status,
         responsePayload: json,
         durationMs: latencyMs,
       });
 
       prevOnlineStateRef.current = isConnected;
-      updateBpjsConfig({ ...customConfig, isOnline: isConnected });
+      updateBpjsConfig({
+        ...customConfig,
+        isOnline: isConnected,
+      });
 
       let syncResult: BpjsSyncResult | null = null;
       if (isConnected && autoUploadOnConnectRef.current) {
@@ -1039,9 +1097,13 @@ export const QueueProvider: React.FC<{ children: ReactNode }> = ({ children }) =
 
   const switchBpjsEnvironment = async (targetEnv: 'tester' | 'production') => {
     const nextBaseUrl = resolveBpjsBaseUrlForEnv(bpjsConfig.baseUrl, targetEnv);
+    const defaultCons = targetEnv === 'production' ? '24048' : '11495';
     const updates: Partial<BpjsBridgingConfig> = {
       environment: targetEnv,
       baseUrl: nextBaseUrl,
+      consId: defaultCons,
+      consIdPcare: defaultCons,
+      consIdAntrol: defaultCons,
     };
     updateBpjsConfig(updates);
     const pingRes = await testBridgingPing(updates);
@@ -1076,18 +1138,18 @@ export const QueueProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     <QueueContext.Provider
       value={{
         queues,
-        patients,
+        patients: isAuthenticated ? patients : [],
         poliList,
         bpjsConfig,
-        bridgingLogs,
-        securityLogs,
+        bridgingLogs: isAuthenticated ? bridgingLogs : [],
+        securityLogs: isAuthenticated ? securityLogs : [],
         currentCalled,
         audioEnabled,
         setAudioEnabled,
         autoUploadOnConnect,
         setAutoUploadOnConnect,
         isSyncingPending,
-        pendingSyncSummary,
+        pendingSyncSummary: isAuthenticated ? pendingSyncSummary : EMPTY_PENDING_SUMMARY,
         lastBpjsSyncResult,
         refreshPendingSyncStatus,
         syncPendingToBpjs,

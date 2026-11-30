@@ -1,18 +1,29 @@
 import { BpjsBridgingConfig, BridgingLog } from '@/types/queue';
 
-// Default config from user's provided credentials in TPMD DR MACHMUJUR
+// Default non-secret config; production/dev secret keys and service user keys are resolved server-side
 export const DEFAULT_BPJS_CONFIG: BpjsBridgingConfig = {
   kdFaskes: "019U901",
   namaFaskes: "KLINIK SOMBAN MEDIKA",
   jenisBridging: "Antrean Online FKTP (Mobile JKN) & PCare",
-  consId: "11495",
-  secretKey: "4xHABA0A84",
-  userKey: "4a1a84234ffc19f0c77750cebfa2444e",
-  userPcareDev: "0195U091-dev",
-  passPcareDev: "Dev1234#",
+  consId: "24048",
+  secretKey: "",
+  userKey: "",
+  consIdPcare: "24048",
+  secretKeyPcare: "",
+  userKeyPcare: "",
+  consIdAntrol: "24048",
+  secretKeyAntrol: "",
+  userKeyAntrol: "",
+  hasSecretKey: true,
+  hasSecretKeyPcare: true,
+  hasUserKeyPcare: true,
+  hasSecretKeyAntrol: true,
+  hasUserKeyAntrol: true,
+  userPcareDev: "",
+  passPcareDev: "",
   emailFaskes: "sombanmedika@gmail.com",
-  environment: "tester",
-  baseUrl: "https://apijkn-dev.bpjs-kesehatan.go.id/antreanfktp_dev",
+  environment: "production",
+  baseUrl: "https://apijkn.bpjs-kesehatan.go.id/antreanfktp",
   isOnline: false, // Default false sampai domain/IP di-whitelist dan koneksi terverifikasi ke server BPJS
   lastSyncTimestamp: new Date().toISOString(),
 };
@@ -95,15 +106,33 @@ export async function generateBpjsSignature(consId: string, secretKey: string, t
 /**
  * Build standard headers for BPJS Bridging API calls
  */
-export async function getBpjsHeaders(config: BpjsBridgingConfig = DEFAULT_BPJS_CONFIG): Promise<Record<string, string>> {
+export async function getBpjsHeaders(
+  config: BpjsBridgingConfig = DEFAULT_BPJS_CONFIG,
+  service: 'pcare' | 'antrol' = 'antrol'
+): Promise<Record<string, string>> {
   const timestamp = Math.floor(Date.now() / 1000).toString();
-  const signature = await generateBpjsSignature(config.consId, config.secretKey, timestamp);
+  const resolvedConsId =
+    service === 'pcare'
+      ? config.consIdPcare || config.consId
+      : config.consIdAntrol || config.consId;
+  const resolvedSecret =
+    service === 'pcare'
+      ? config.secretKeyPcare || config.secretKey
+      : config.secretKeyAntrol || config.secretKey;
+  const signature = resolvedSecret
+    ? await generateBpjsSignature(resolvedConsId, resolvedSecret, timestamp)
+    : 'computed-server-side';
+
+  const resolvedUserKeyPreview =
+    service === 'pcare'
+      ? config.userKeyPcare || config.userKeyPcareMasked || 'server-managed'
+      : config.userKeyAntrol || config.userKey || config.userKeyAntrolMasked || config.userKeyMasked || 'server-managed';
 
   return {
-    "X-cons-id": config.consId,
+    "X-cons-id": resolvedConsId,
     "X-timestamp": timestamp,
     "X-signature": signature,
-    "user_key": config.userKey,
+    "user_key": resolvedUserKeyPreview,
     "Content-Type": "Application/json; charset=utf-8",
   };
 }

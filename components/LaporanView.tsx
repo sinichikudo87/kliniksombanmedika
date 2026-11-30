@@ -283,7 +283,13 @@ export const LaporanView: React.FC = () => {
   };
 
   const downloadCsvFile = (headers: string[], rows: any[][], filename: string) => {
-    const escapeCell = (val: any) => `"${String(val ?? '').replace(/"/g, '""')}"`;
+    const escapeCell = (val: any) => {
+      let str = String(val ?? '');
+      if (/^[=+\-@\t\r]/.test(str)) {
+        str = `'${str}`;
+      }
+      return `"${str.replace(/"/g, '""')}"`;
+    };
     const csvContent = [headers.map(escapeCell).join(','), ...rows.map((r) => r.map(escapeCell).join(','))].join('\n');
     const blob = new Blob(['\uFEFF' + csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);

@@ -1,8 +1,22 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { mySqlDb } from '@/lib/mysql-db';
+import {
+  checkRateLimit,
+  getClientIp,
+  sanitizeErrorForClient,
+  signWsFktpToken,
+} from '@/lib/server-auth';
 
 export async function GET(req: NextRequest) {
-  const username = req.headers.get('x-username');
+  const clientIp = getClientIp(req);
+  if (!checkRateLimit(`ws-auth:${clientIp}`, 30, 5 * 60 * 1000)) {
+    return NextResponse.json(
+      { metadata: { code: 429, message: 'Terlalu banyak permintaan otentikasi' } },
+      { status: 429 }
+    );
+  }
+
+  const username = req.headers.get('x-username')?.trim();
   const password = req.headers.get('x-password');
 
   if (!username || !password) {
@@ -20,7 +34,7 @@ export async function GET(req: NextRequest) {
   try {
     const authResult = await mySqlDb.authenticateUser(username, password);
 
-    if (!authResult.success) {
+    if (!authResult.success || !authResult.user) {
       return NextResponse.json(
         {
           metadata: {
@@ -32,7 +46,7 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    const token = `eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.sombanmedika_${Date.now()}`;
+    const token = signWsFktpToken(authResult.user.username, authResult.user.role);
 
     return NextResponse.json({
       response: {
@@ -43,12 +57,12 @@ export async function GET(req: NextRequest) {
         message: 'OK',
       },
     });
-  } catch (err: any) {
+  } catch (err: unknown) {
     return NextResponse.json(
       {
         metadata: {
           code: 500,
-          message: 'Gagal verifikasi kredensial akun: ' + err.message,
+          message: sanitizeErrorForClient(err, 'Gagal verifikasi kredensial akun'),
         },
       },
       { status: 500 }

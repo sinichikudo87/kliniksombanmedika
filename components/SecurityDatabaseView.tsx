@@ -40,7 +40,7 @@ export const SecurityDatabaseView: React.FC = () => {
   const { user, setIsLoginModalOpen } = useAuth();
   const { patients, securityLogs, addSecurityLog, bpjsConfig, queues, bridgingLogs } = useQueue();
 
-  const [masterPasscode, setMasterPasscode] = useState<string>('DrMachmujurSecure2026!');
+  const [masterPasscode, setMasterPasscode] = useState<string>('');
   const [isUnlocked, setIsUnlocked] = useState<boolean>(false);
   const [activeTab, setActiveTab] = useState<'USERS' | 'MYSQL' | 'RECORDS' | 'AUDIT' | 'PLAYGROUND' | 'DATABASE_INFO'>('USERS');
   const [rawServerDb, setRawServerDb] = useState<string>('');
@@ -333,14 +333,18 @@ export const SecurityDatabaseView: React.FC = () => {
     }
 
     const headers = Object.keys(rows[0]);
+    const sanitizeCsvField = (raw: unknown) => {
+      let str = raw === null || raw === undefined ? '' : String(raw);
+      if (/^[=+\-@\t\r]/.test(str)) {
+        str = `'${str}`;
+      }
+      return `"${str.replace(/"/g, '""')}"`;
+    };
     const csvContent = [
-      headers.join(','),
+      headers.map(sanitizeCsvField).join(','),
       ...rows.map((row) =>
         headers
-          .map((h) => {
-            const val = row[h] === null || row[h] === undefined ? '' : String(row[h]);
-            return `"${val.replace(/"/g, '""')}"`;
-          })
+          .map((h) => sanitizeCsvField(row[h]))
           .join(',')
       ),
     ].join('\n');
@@ -361,6 +365,10 @@ export const SecurityDatabaseView: React.FC = () => {
   const [copied, setCopied] = useState<boolean>(false);
 
   const handleTestEncrypt = async () => {
+    if (masterPasscode.trim().length < 6) {
+      showSwalError('Masukkan Kunci Master RME (minimal 6 karakter) pada panel atas terlebih dahulu.', 'Kunci Master Diperlukan');
+      return;
+    }
     try {
       const cipher = await encryptData(plainInput, masterPasscode);
       setEncryptedOutput(cipher);
@@ -371,6 +379,10 @@ export const SecurityDatabaseView: React.FC = () => {
   };
 
   const handleTestDecrypt = async () => {
+    if (masterPasscode.trim().length < 6) {
+      showSwalError('Masukkan Kunci Master RME (minimal 6 karakter) pada panel atas terlebih dahulu.', 'Kunci Master Diperlukan');
+      return;
+    }
     try {
       if (!encryptedOutput) return;
       const plain = await decryptData(encryptedOutput, masterPasscode);
@@ -389,7 +401,7 @@ export const SecurityDatabaseView: React.FC = () => {
       encryptionStandard: 'AES-256-GCM-PBKDF2',
       patients: patients.map((p) => ({
         id: p.id,
-        encryptedPayload: p.encryptedData || btoa(JSON.stringify(p)),
+        encryptedPayload: p.encryptedData || '[ENCRYPTED_ON_SERVER]',
         statusBpjs: p.statusBpjs,
         faskesTingkat1: p.faskesTingkat1,
       })),
@@ -493,11 +505,15 @@ export const SecurityDatabaseView: React.FC = () => {
                 type="password"
                 value={masterPasscode}
                 onChange={(e) => setMasterPasscode(e.target.value)}
-                placeholder="Passcode Kunci Master"
+                placeholder="Masukkan Kunci Master (min. 6 karakter)"
                 className="w-full text-xs py-2 px-3 bg-slate-900 border border-slate-700 rounded-lg text-white font-mono focus:border-emerald-500 focus:outline-none"
               />
               <button
                 onClick={() => {
+                  if (!isUnlocked && masterPasscode.trim().length < 6) {
+                    showSwalError('Masukkan Kunci Master RME minimal 6 karakter untuk membuka tampilan plaintext.', 'Kunci Master Diperlukan');
+                    return;
+                  }
                   setIsUnlocked(!isUnlocked);
                   addSecurityLog(
                     isUnlocked ? 'ENCRYPT' : 'DECRYPT',

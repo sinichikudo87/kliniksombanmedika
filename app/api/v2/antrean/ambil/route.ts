@@ -1,17 +1,18 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getMySqlPool } from '@/lib/mysql-db';
+import { requireWsFktpOrStaff, sanitizeErrorForClient } from '@/lib/server-auth';
 
 export async function POST(req: NextRequest) {
   try {
+    const auth = await requireWsFktpOrStaff(req);
+    if (!auth.ok) return auth.response;
+
     const body = await req.json().catch(() => ({}));
     const {
       nomorkartu,
       nik,
-      nohp,
       kodepoli = 'UMU',
       tanggalperiksa,
-      kodedokter,
-      jampraktek,
     } = body;
 
     if (!nik && !nomorkartu) {
@@ -122,7 +123,10 @@ export async function POST(req: NextRequest) {
         message: 'OK',
       },
     });
-  } catch (err: any) {
-    return NextResponse.json({ metadata: { code: 500, message: 'Server Error: ' + err.message } }, { status: 500 });
+  } catch (err: unknown) {
+    return NextResponse.json(
+      { metadata: { code: 500, message: sanitizeErrorForClient(err, 'Terjadi kesalahan server') } },
+      { status: 500 }
+    );
   }
 }

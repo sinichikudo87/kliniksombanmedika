@@ -1,8 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getMySqlPool } from '@/lib/mysql-db';
+import { requireWsFktpOrStaff, sanitizeErrorForClient } from '@/lib/server-auth';
 
 export async function POST(req: NextRequest) {
   try {
+    const auth = await requireWsFktpOrStaff(req);
+    if (!auth.ok) return auth.response;
+
     const body = await req.json().catch(() => ({}));
     const { nik, nomorkartu, nama, nohp, alamat, jeniskelamin = 'L', tgllahir = null } = body;
 
@@ -13,7 +17,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    if (!nama || !nama.trim()) {
+    if (!nama || typeof nama !== 'string' || !nama.trim()) {
       return NextResponse.json(
         { metadata: { code: 400, message: 'Nama pasien wajib diisi' } },
         { status: 400 }
@@ -57,11 +61,11 @@ export async function POST(req: NextRequest) {
         patientId,
         nik || `NIK-${Date.now()}`,
         nomorkartu || null,
-        nama.trim(),
+        nama.trim().slice(0, 120),
         tgllahir || null,
-        jeniskelamin,
-        nohp || '',
-        alamat || '',
+        jeniskelamin === 'P' ? 'P' : 'L',
+        String(nohp || '').slice(0, 20),
+        String(alamat || '').slice(0, 300),
         nomorkartu ? 'Peserta BPJS' : 'Pasien Umum',
         faskesName,
       ]
@@ -79,7 +83,10 @@ export async function POST(req: NextRequest) {
         message: 'Data Pasien Baru Berhasil Disimpan',
       },
     });
-  } catch (err: any) {
-    return NextResponse.json({ metadata: { code: 500, message: 'Server Error: ' + err.message } }, { status: 500 });
+  } catch (err: unknown) {
+    return NextResponse.json(
+      { metadata: { code: 500, message: sanitizeErrorForClient(err, 'Terjadi kesalahan server') } },
+      { status: 500 }
+    );
   }
 }

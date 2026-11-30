@@ -296,9 +296,15 @@ export const PcareView: React.FC<PcareViewProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           action: 'verify_peserta',
-          consId: bpjsConfig.consId,
-          secretKey: bpjsConfig.secretKey,
+          consId: bpjsConfig.consIdPcare || bpjsConfig.consId,
+          secretKey: bpjsConfig.secretKeyPcare || bpjsConfig.secretKey,
           userKey: bpjsConfig.userKey,
+          consIdPcare: bpjsConfig.consIdPcare,
+          secretKeyPcare: bpjsConfig.secretKeyPcare,
+          userKeyPcare: bpjsConfig.userKeyPcare,
+          consIdAntrol: bpjsConfig.consIdAntrol,
+          secretKeyAntrol: bpjsConfig.secretKeyAntrol,
+          userKeyAntrol: bpjsConfig.userKeyAntrol,
           kdFaskes: bpjsConfig.kdFaskes,
           userPcareDev: bpjsConfig.userPcareDev,
           passPcareDev: bpjsConfig.passPcareDev,
@@ -363,9 +369,15 @@ export const PcareView: React.FC<PcareViewProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           action: 'pcare_pendaftaran',
-          consId: bpjsConfig.consId,
-          secretKey: bpjsConfig.secretKey,
+          consId: bpjsConfig.consIdPcare || bpjsConfig.consId,
+          secretKey: bpjsConfig.secretKeyPcare || bpjsConfig.secretKey,
           userKey: bpjsConfig.userKey,
+          consIdPcare: bpjsConfig.consIdPcare,
+          secretKeyPcare: bpjsConfig.secretKeyPcare,
+          userKeyPcare: bpjsConfig.userKeyPcare,
+          consIdAntrol: bpjsConfig.consIdAntrol,
+          secretKeyAntrol: bpjsConfig.secretKeyAntrol,
+          userKeyAntrol: bpjsConfig.userKeyAntrol,
           kdFaskes: bpjsConfig.kdFaskes,
           userPcareDev: bpjsConfig.userPcareDev,
           passPcareDev: bpjsConfig.passPcareDev,
@@ -432,9 +444,15 @@ export const PcareView: React.FC<PcareViewProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           action: statusPulang === '2' ? 'pcare_rujukan' : 'pcare_kunjungan',
-          consId: bpjsConfig.consId,
-          secretKey: bpjsConfig.secretKey,
+          consId: bpjsConfig.consIdPcare || bpjsConfig.consId,
+          secretKey: bpjsConfig.secretKeyPcare || bpjsConfig.secretKey,
           userKey: bpjsConfig.userKey,
+          consIdPcare: bpjsConfig.consIdPcare,
+          secretKeyPcare: bpjsConfig.secretKeyPcare,
+          userKeyPcare: bpjsConfig.userKeyPcare,
+          consIdAntrol: bpjsConfig.consIdAntrol,
+          secretKeyAntrol: bpjsConfig.secretKeyAntrol,
+          userKeyAntrol: bpjsConfig.userKeyAntrol,
           kdFaskes: bpjsConfig.kdFaskes,
           userPcareDev: bpjsConfig.userPcareDev,
           passPcareDev: bpjsConfig.passPcareDev,
@@ -541,9 +559,15 @@ export const PcareView: React.FC<PcareViewProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           action: 'pcare_rujukan',
-          consId: bpjsConfig.consId,
-          secretKey: bpjsConfig.secretKey,
+          consId: bpjsConfig.consIdPcare || bpjsConfig.consId,
+          secretKey: bpjsConfig.secretKeyPcare || bpjsConfig.secretKey,
           userKey: bpjsConfig.userKey,
+          consIdPcare: bpjsConfig.consIdPcare,
+          secretKeyPcare: bpjsConfig.secretKeyPcare,
+          userKeyPcare: bpjsConfig.userKeyPcare,
+          consIdAntrol: bpjsConfig.consIdAntrol,
+          secretKeyAntrol: bpjsConfig.secretKeyAntrol,
+          userKeyAntrol: bpjsConfig.userKeyAntrol,
           kdFaskes: bpjsConfig.kdFaskes,
           userPcareDev: bpjsConfig.userPcareDev,
           passPcareDev: bpjsConfig.passPcareDev,
@@ -596,7 +620,11 @@ export const PcareView: React.FC<PcareViewProps> = ({
   const handleTestPing = async () => {
     setIsTestingPing(true);
     try {
-      const res = await testBridgingPing();
+      const pcareEndpoint =
+        bpjsConfig.environment === 'production'
+          ? 'https://apijkn.bpjs-kesehatan.go.id/pcare-rest'
+          : 'https://apijkn-dev.bpjs-kesehatan.go.id/pcare-rest-dev';
+      const res = await testBridgingPing(undefined, { baseUrlOverride: pcareEndpoint });
       if (res && res.success) {
         showSwalSuccess(
           `Koneksi ke Web Service PCare (${bpjsConfig.environment === 'production' ? 'Production' : 'Development'}) terverifikasi aktif. Latensi: ${res.latencyMs} ms.`,
@@ -653,14 +681,22 @@ export const PcareView: React.FC<PcareViewProps> = ({
             </p>
 
             {/* Credential Specs Strip */}
-            <div className="pt-2 flex flex-wrap items-center gap-3 text-xs text-slate-300">
+            <div className="pt-2 flex flex-wrap items-center gap-2.5 text-xs text-slate-300">
               <div className="flex items-center gap-1.5 bg-black/25 px-2.5 py-1 rounded-lg border border-white/10">
-                <span className="text-slate-400">User Dev:</span>
-                <span className="font-mono font-bold text-white">{bpjsConfig.userPcareDev || '-'}</span>
+                <span className="text-slate-400">ConsID PCare:</span>
+                <span className="font-mono font-bold text-white">{bpjsConfig.consIdPcare || bpjsConfig.consId || '-'}</span>
               </div>
               <div className="flex items-center gap-1.5 bg-black/25 px-2.5 py-1 rounded-lg border border-white/10">
-                <span className="text-slate-400">ConsID:</span>
-                <span className="font-mono font-bold text-white">{bpjsConfig.consId || '-'}</span>
+                <span className="text-slate-400">Secret PCare:</span>
+                <span className="font-mono font-bold text-teal-300">
+                  {bpjsConfig.secretKeyPcareMasked || bpjsConfig.secretKeyMasked || (bpjsConfig.hasSecretKeyPcare ? 'Tersimpan' : '-')}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 bg-black/25 px-2.5 py-1 rounded-lg border border-white/10">
+                <span className="text-slate-400">User Key PCare:</span>
+                <span className="font-mono font-bold text-emerald-300">
+                  {bpjsConfig.userKeyPcareMasked || (bpjsConfig.hasUserKeyPcare ? 'Tersimpan' : '-')}
+                </span>
               </div>
               <div className="flex items-center gap-1.5 bg-black/25 px-2.5 py-1 rounded-lg border border-white/10">
                 <span className="text-slate-400">KD Faskes:</span>

@@ -1,24 +1,56 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getMySqlPool } from '@/lib/mysql-db';
+import { maskName, maskSensitive } from '@/lib/encrypted-db';
+import {
+  checkRateLimit,
+  getAuthenticatedUser,
+  getClientIp,
+  sanitizeErrorForClient,
+  verifySameOriginCsrf,
+  verifyWsFktpToken,
+} from '@/lib/server-auth';
 
-async function handleSisa(kodebooking?: string | null) {
+async function handleSisa(req: NextRequest, kodebooking?: string | null) {
   try {
-    if (!kodebooking) {
+    const xToken = req.headers.get('x-token');
+    const validWsToken = xToken ? verifyWsFktpToken(xToken) : null;
+    const staffUser = validWsToken ? null : await getAuthenticatedUser(req);
+    const isAuthorized = Boolean(validWsToken || staffUser);
+
+    if (xToken && !validWsToken) {
+      return NextResponse.json(
+        { metadata: { code: 401, message: 'Token x-token tidak valid atau kedaluwarsa' } },
+        { status: 401 }
+      );
+    }
+
+    if (!isAuthorized) {
+      const clientIp = getClientIp(req);
+      if (!checkRateLimit(`kiosk_sisa:${clientIp}`, 30, 60 * 1000)) {
+        return NextResponse.json(
+          { metadata: { code: 429, message: 'Terlalu banyak permintaan cek antrean. Silakan tunggu sebentar.' } },
+          { status: 429 }
+        );
+      }
+    }
+
+    if (!kodebooking || typeof kodebooking !== 'string' || !kodebooking.trim()) {
       return NextResponse.json(
         { metadata: { code: 400, message: 'Parameter kodebooking wajib disertakan' } },
         { status: 400 }
       );
     }
 
+    const cleanCode = kodebooking.trim();
     const pool = getMySqlPool();
     const [queueRows]: [any, any] = await pool.query(
       'SELECT * FROM queues WHERE kode_booking = ? OR nomor_antrean = ? LIMIT 1',
-      [kodebooking.trim(), kodebooking.trim()]
+      [cleanCode, cleanCode]
     );
 
     if (!queueRows || queueRows.length === 0) {
       return NextResponse.json(
-        { metadata: { code: 404, message: `Data antrean dengan kode ${kodebooking} tidak ditemukan` } },
+        { metadata: { code: 404, message: 'Data antrean dengan kode tersebut tidak ditemukan' } },
         { status: 404 }
       );
     }
@@ -50,10 +82,10 @@ async function handleSisa(kodebooking?: string | null) {
         namapoli: q.poli_nama,
         namadokter: q.dokter_nama || '',
         ruang: q.ruang_nama || '',
-        patientid: q.patient_id || '',
-        nik: q.nik || '',
-        nomorkartu: q.no_bpjs || '',
-        namapasien: q.nama_pasien || '',
+        patientid: isAuthorized ? q.patient_id || '' : '',
+        nik: isAuthorized ? q.nik || '' : maskSensitive(q.nik || '', 4, 3),
+        nomorkartu: isAuthorized ? q.no_bpjs || '' : maskSensitive(q.no_bpjs || '', 4, 3),
+        namapasien: isAuthorized ? q.nama_pasien || '' : maskName(q.nama_pasien || ''),
         status: q.status,
         waktudaftar: q.waktu_daftar,
         estimasi_jam_panggil: q.estimasi_jam_panggil || '',
@@ -61,25 +93,39 @@ async function handleSisa(kodebooking?: string | null) {
         kodebooking: q.kode_booking || '',
         sisaantrean: sisa,
         antreanpanggil: panggil,
-        waktutunggu: q.estimasi_waktu_tunggu_menit || (sisa * 10),
-        keterangan: q.status === 'SELESAI' ? 'Pelayanan selesai' : (q.status === 'DIPANGGIL' ? 'Sedang dipanggil' : 'Antrean menunggu pelayanan'),
+        waktutunggu: q.estimasi_waktu_tunggu_menit || sisa * 10,
+        keterangan:
+          q.status === 'SELESAI'
+            ? 'Pelayanan selesai'
+            : q.status === 'DIPANGGIL'
+            ? 'Sedang dipanggil'
+            : 'Antrean menunggu pelayanan',
       },
       metadata: {
         code: 200,
         message: 'OK',
       },
     });
-  } catch (err: any) {
-    return NextResponse.json({ metadata: { code: 500, message: 'Server Error: ' + err.message } }, { status: 500 });
+  } catch (err: unknown) {
+    return NextResponse.json(
+      { metadata: { code: 500, message: sanitizeErrorForClient(err, 'Terjadi kesalahan server') } },
+      { status: 500 }
+    );
   }
 }
 
 export async function POST(req: NextRequest) {
+  if (!req.headers.get('x-token') && !verifySameOriginCsrf(req)) {
+    return NextResponse.json(
+      { metadata: { code: 403, message: 'Permintaan ditolak oleh kebijakan keamanan origin' } },
+      { status: 403 }
+    );
+  }
   const body = await req.json().catch(() => ({}));
-  return handleSisa(body.kodebooking);
+  return handleSisa(req, body.kodebooking);
 }
 
 export async function GET(req: NextRequest) {
   const kodebooking = req.nextUrl.searchParams.get('kodebooking');
-  return handleSisa(kodebooking);
+  return handleSisa(req, kodebooking);
 }

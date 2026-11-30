@@ -67,14 +67,14 @@ function MainApp() {
     }
   };
 
-  const handleDownloadExcel = () => {
+  const handleDownloadExcel = async () => {
     setIsDownloadingExcel(true);
     try {
       const defaultDomain = typeof window !== 'undefined' && window.location.origin
         ? window.location.origin
         : 'https://kliniksombanmedika.id';
 
-      const ok = exportWsFktpExcel({
+      const ok = await exportWsFktpExcel({
         customBaseUrl: defaultDomain,
         namaFaskes: bpjsConfig.namaFaskes,
         kdFaskes: bpjsConfig.kdFaskes,

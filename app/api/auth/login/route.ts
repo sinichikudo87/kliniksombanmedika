@@ -1,22 +1,47 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { cookies } from 'next/headers';
 import { mySqlDb } from '@/lib/mysql-db';
+import {
+  checkRateLimit,
+  getClientIp,
+  getSessionCookieOptions,
+  LEGACY_COOKIE_NAME,
+  sanitizeErrorForClient,
+  SESSION_COOKIE_NAME,
+  signSessionToken,
+  verifySameOriginCsrf,
+} from '@/lib/server-auth';
 
 export async function POST(req: NextRequest) {
   try {
-    const body = await req.json();
-    const { username, password } = body;
-
-    if (!username || !password) {
+    if (!verifySameOriginCsrf(req)) {
       return NextResponse.json(
-        { success: false, message: 'Username dan password wajib diisi' },
+        { success: false, message: 'Permintaan lintas origin ditolak.' },
+        { status: 403 }
+      );
+    }
+
+    const clientIp = getClientIp(req);
+    if (!checkRateLimit(`login:${clientIp}`, 20, 5 * 60 * 1000)) {
+      return NextResponse.json(
+        { success: false, message: 'Terlalu banyak percobaan login. Silakan tunggu beberapa menit.' },
+        { status: 429 }
+      );
+    }
+
+    const body = await req.json().catch(() => ({}));
+    const username = typeof body.username === 'string' ? body.username.trim() : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+
+    if (!username || !password || username.length > 80 || password.length > 128) {
+      return NextResponse.json(
+        { success: false, message: 'Username dan password wajib diisi dengan format yang valid' },
         { status: 400 }
       );
     }
 
     const authResult = await mySqlDb.authenticateUser(username, password);
 
-    if (!authResult.success) {
+    if (!authResult.success || !authResult.user) {
       return NextResponse.json(
         {
           success: false,
@@ -27,29 +52,27 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Set server session cookie (no client localStorage needed)
-    try {
-      const cookieStore = await cookies();
-      cookieStore.set('tpmd_session_username', authResult.user.username, {
-        httpOnly: true,
-        sameSite: 'lax',
-        path: '/',
-        maxAge: 60 * 60 * 24 * 7, // 7 days
-      });
-    } catch (cookieErr) {
-      console.warn('Gagal set session cookie:', cookieErr);
-    }
+    const sessionToken = signSessionToken({
+      id: authResult.user.id,
+      username: authResult.user.username,
+      role: authResult.user.role,
+    });
 
-    return NextResponse.json({
+    const response = NextResponse.json({
       success: true,
       message: authResult.message,
       user: authResult.user,
       source: authResult.source,
       loginTime: new Date().toISOString(),
     });
-  } catch (error: any) {
+
+    response.cookies.set(SESSION_COOKIE_NAME, sessionToken, getSessionCookieOptions(req, 60 * 60 * 24 * 7));
+    response.cookies.delete(LEGACY_COOKIE_NAME);
+
+    return response;
+  } catch (error: unknown) {
     return NextResponse.json(
-      { success: false, message: error.message || 'Terjadi kesalahan sistem autentikasi' },
+      { success: false, message: sanitizeErrorForClient(error, 'Terjadi kesalahan sistem autentikasi') },
       { status: 500 }
     );
   }

@@ -2,6 +2,21 @@ import { NextRequest, NextResponse } from 'next/server';
 import crypto from 'crypto';
 import { getMySqlPool, mySqlDb } from '@/lib/mysql-db';
 import { decryptBpjsResponse } from '@/lib/bpjs-crypto';
+import {
+  resolveBpjsServiceCredentials,
+  maskSecretValue,
+  BpjsServiceType,
+} from '@/lib/bpjs-server-config';
+import {
+  BpjsUrlValidationError,
+  checkRateLimit,
+  getAuthenticatedUser,
+  getClientIp,
+  requireStaffSession,
+  sanitizeErrorForClient,
+  validateBpjsOutboundUrl,
+  verifySameOriginCsrf,
+} from '@/lib/server-auth';
 
 function getTodayWibYYYYMMDD(): string {
   return new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' });
@@ -37,8 +52,57 @@ function mapPoliToBpjsCode(poliKode?: string | null): string {
 
 export async function POST(req: NextRequest) {
   try {
-    const body = await req.json();
-    const { action, consId, secretKey, userKey, kdFaskes, payload } = body;
+    if (!verifySameOriginCsrf(req)) {
+      return NextResponse.json(
+        { metaData: { code: 403, message: 'Permintaan lintas origin ditolak oleh kebijakan keamanan.' } },
+        { status: 403 }
+      );
+    }
+
+    const body = await req.json().catch(() => ({}));
+    const {
+      action,
+      consId,
+      secretKey,
+      userKey,
+      consIdPcare,
+      secretKeyPcare,
+      userKeyPcare,
+      consIdAntrol,
+      secretKeyAntrol,
+      userKeyAntrol,
+      kdFaskes,
+      payload,
+    } = body;
+
+    const staffOnlyActions = new Set([
+      'generate_headers',
+      'ping',
+      'pcare_pendaftaran',
+      'pcare_kunjungan',
+      'pcare_rujukan',
+      'antrean_updatewaktu',
+      'antrean_batal',
+      'pending_status',
+      'sync_pending_bpjs',
+    ]);
+
+    const kioskAllowedActions = new Set(['verify_peserta', 'antrean_add']);
+    if (!action || (!staffOnlyActions.has(action) && !kioskAllowedActions.has(action))) {
+      return NextResponse.json(
+        { metaData: { code: 400, message: 'Aksi bridging tidak dikenali atau tidak diizinkan.' } },
+        { status: 400 }
+      );
+    }
+
+    let sessionUser = null;
+    if (staffOnlyActions.has(action)) {
+      const auth = await requireStaffSession(req);
+      if (!auth.ok) return auth.response;
+      sessionUser = auth.user;
+    } else {
+      sessionUser = await getAuthenticatedUser(req);
+    }
 
     let dbCfg: any = null;
     try {
@@ -51,41 +115,75 @@ export async function POST(req: NextRequest) {
       dbCfg = null;
     }
 
-    const actualConsId = consId || dbCfg?.cons_id || '';
-    const actualSecret = secretKey || dbCfg?.secret_key || '';
-    const actualUserKey = userKey || dbCfg?.user_key || '';
-    const actualKdFaskes = kdFaskes || dbCfg?.kd_faskes || '';
-    const actualNamaFaskes = dbCfg?.nama_faskes || '';
-    const actualUserPcare = body.userPcareDev || dbCfg?.dev_user || '';
-    const actualPassPcare = body.passPcareDev || dbCfg?.dev_pass || '';
+    // Untrusted/unauthenticated kiosk callers cannot inject credentials, environment, or target URLs
+    const overrides = sessionUser
+      ? {
+          consId,
+          secretKey,
+          userKey,
+          consIdPcare,
+          secretKeyPcare,
+          userKeyPcare,
+          consIdAntrol,
+          secretKeyAntrol,
+          userKeyAntrol,
+          userPcareDev: body.userPcareDev,
+          passPcareDev: body.passPcareDev,
+          kdFaskes,
+        }
+      : {};
 
-    // Current UTC timestamp in seconds
-    const timestamp = Math.floor(Date.now() / 1000).toString();
+    const buildServiceContext = (service: BpjsServiceType, envHint?: string) => {
+      const creds = resolveBpjsServiceCredentials({
+        dbCfg,
+        overrides,
+        environment: envHint || (sessionUser ? body.environment : undefined),
+        service,
+      });
+      const timestamp = Math.floor(Date.now() / 1000).toString();
+      const signatureData = `${creds.consId}&${timestamp}`;
+      const signature = creds.secretKey
+        ? crypto.createHmac('sha256', creds.secretKey).update(signatureData).digest('base64')
+        : '';
 
-    // Compute HMAC-SHA256 signature
-    const signatureData = `${actualConsId}&${timestamp}`;
-    const hmac = crypto.createHmac('sha256', actualSecret);
-    hmac.update(signatureData);
-    const signature = hmac.digest('base64');
+      const outboundHeaders: Record<string, string> = {
+        'X-cons-id': creds.consId,
+        'X-timestamp': timestamp,
+        'X-signature': signature,
+        'user_key': creds.userKey,
+        'Content-Type': 'Application/json; charset=utf-8',
+      };
 
-    const headers: Record<string, string> = {
-      'X-cons-id': actualConsId,
-      'X-timestamp': timestamp,
-      'X-signature': signature,
-      'user_key': actualUserKey,
-      'Content-Type': 'Application/json; charset=utf-8',
-    };
-
-    const getHeadersForUrl = (url: string): Record<string, string> => {
-      if (url.includes('pcare') && actualUserPcare && actualPassPcare) {
-        const basicToken = Buffer.from(`${actualUserPcare}:${actualPassPcare}:095`).toString('base64');
-        return {
-          ...headers,
-          'X-Authorization': `Basic ${basicToken}`,
-        };
+      if (service === 'pcare' && creds.userPcare && creds.passPcare) {
+        const basicToken = Buffer.from(`${creds.userPcare}:${creds.passPcare}:095`).toString('base64');
+        outboundHeaders['X-Authorization'] = `Basic ${basicToken}`;
       }
-      return headers;
+
+      const safeHeaders: Record<string, string> = {
+        'X-cons-id': creds.consId,
+        'X-timestamp': timestamp,
+        'X-signature': signature,
+        'user_key': maskSecretValue(creds.userKey) || '-',
+        'Content-Type': 'Application/json; charset=utf-8',
+      };
+      if (outboundHeaders['X-Authorization']) {
+        safeHeaders['X-Authorization'] = 'Basic ••••••••';
+      }
+
+      return {
+        ...creds,
+        timestamp,
+        signature,
+        outboundHeaders,
+        safeHeaders,
+      };
     };
+
+    const defaultAntrolCtx = buildServiceContext('antrol');
+    const actualKdFaskes = defaultAntrolCtx.kdFaskes;
+    const actualNamaFaskes = defaultAntrolCtx.namaFaskes;
+    const headers = defaultAntrolCtx.safeHeaders;
+    const timestamp = defaultAntrolCtx.timestamp;
 
     const persistBpjsOnlineStatus = async (online: boolean) => {
       try {
@@ -96,14 +194,42 @@ export async function POST(req: NextRequest) {
       }
     };
 
+    if (action === 'generate_headers') {
+      const targetService: BpjsServiceType = body.service === 'pcare' ? 'pcare' : 'antrol';
+      const ctx = buildServiceContext(targetService);
+      return NextResponse.json({
+        metaData: { code: 200, message: `Header HMAC-SHA256 (${targetService.toUpperCase()}) berhasil dibuat` },
+        headers: ctx.safeHeaders,
+        response: {
+          service: targetService,
+          environment: ctx.environment,
+          consId: ctx.consId,
+          userKeyMasked: maskSecretValue(ctx.userKey),
+        },
+      });
+    }
+
     if (action === 'ping') {
-      const targetBaseUrl = (
-        body.baseUrl ||
-        dbCfg?.base_url ||
-        (body.environment === 'production'
+      const resolvedEnv = body.environment || dbCfg?.environment || 'production';
+      const fallbackPingUrl =
+        resolvedEnv === 'production'
           ? 'https://apijkn.bpjs-kesehatan.go.id/antreanfktp'
-          : 'https://apijkn-dev.bpjs-kesehatan.go.id/antreanfktp_dev')
-      ).replace(/\/+$/, '');
+          : 'https://apijkn-dev.bpjs-kesehatan.go.id/antreanfktp_dev';
+
+      let targetBaseUrl: string;
+      try {
+        targetBaseUrl = validateBpjsOutboundUrl(body.baseUrl || dbCfg?.base_url, fallbackPingUrl);
+      } catch (urlErr: unknown) {
+        return NextResponse.json(
+          {
+            metaData: {
+              code: 400,
+              message: urlErr instanceof BpjsUrlValidationError ? urlErr.message : 'Base URL BPJS tidak valid.',
+            },
+          },
+          { status: 400 }
+        );
+      }
 
       const todayWib = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' });
 
@@ -124,10 +250,12 @@ export async function POST(req: NextRequest) {
         candidateEndpoints = ['/ref/poli'];
       }
 
-      const isDev = body.environment === 'tester' || targetBaseUrl.includes('dev');
+      const isDev = resolvedEnv === 'tester' || targetBaseUrl.includes('dev');
       const envModeText = isDev ? 'Development / Tester (Trustmark Dev)' : 'Production (BPJS Live)';
       const envType = isDev ? 'development' : 'production';
-      const requestHeaders = getHeadersForUrl(targetBaseUrl);
+      const pingService: BpjsServiceType = targetBaseUrl.includes('pcare') ? 'pcare' : 'antrol';
+      const pingCtx = buildServiceContext(pingService, isDev ? 'tester' : 'production');
+      const requestHeaders = pingCtx.outboundHeaders;
 
       let lastTestedUrl = `${targetBaseUrl}${candidateEndpoints[0]}`;
       let lastHttpStatus = 0;
@@ -166,9 +294,9 @@ export async function POST(req: NextRequest) {
             await persistBpjsOnlineStatus(true);
             const decryptedPingBody = decryptBpjsResponse(
               bpjsData?.response,
-              actualConsId,
-              actualSecret,
-              timestamp
+              pingCtx.consId,
+              pingCtx.secretKey,
+              pingCtx.timestamp
             );
 
             const bpjsMeta = {
@@ -183,10 +311,12 @@ export async function POST(req: NextRequest) {
             const resPayload = {
               faskes: actualNamaFaskes,
               kdFaskes: actualKdFaskes,
+              service: pingService,
               module: moduleName,
-              consId: actualConsId,
-              timestamp,
-              signature,
+              consId: pingCtx.consId,
+              userKeyMasked: maskSecretValue(pingCtx.userKey),
+              timestamp: pingCtx.timestamp,
+              signature: pingCtx.signature,
               baseUrl: targetBaseUrl,
               endpointTested: pingUrl,
               httpStatus: bpjsRes.status,
@@ -202,7 +332,7 @@ export async function POST(req: NextRequest) {
               response: resPayload,
               metadata: bpjsMeta,
               metaData: bpjsMeta,
-              headers: requestHeaders,
+              headers: pingCtx.safeHeaders,
             });
           }
 
@@ -213,7 +343,6 @@ export async function POST(req: NextRequest) {
         } catch (err: any) {
           const causeCode = err?.cause?.code ? ` (${err.cause.code})` : '';
           lastNetworkError = `${err?.name || 'NetworkError'}: ${err?.message || 'Gagal menghubungi server BPJS'}${causeCode}`;
-          // Timeout or connection refusal applies to host, no need to retry multiple paths on same host
           if (
             err?.name === 'TimeoutError' ||
             err?.name === 'AbortError' ||
@@ -247,7 +376,7 @@ export async function POST(req: NextRequest) {
       let diagnosticMessage = '';
       if (isGatewayReached) {
         if (bpjsErrMsg.toLowerCase().includes('not registered for this service') || effectiveErrorCode === 401) {
-          diagnosticMessage = `IP server sudah tembus ke gateway BPJS (HTTP ${lastHttpStatus}), namun Cons ID (${actualConsId}) & User Key belum terdaftar/aktif untuk layanan "${moduleName}" mode ${envModeText} (BPJS: "${bpjsErrMsg || 'Unauthorized'}"). Di BPJS Trustmark, User Key berbeda antara PCare vs Antrean FKTP dan antara Development vs Production — silakan gunakan User Key & Cons ID khusus ${moduleName} ${isDev ? 'Development' : 'Production'}.`;
+          diagnosticMessage = `IP server sudah tembus ke gateway BPJS (HTTP ${lastHttpStatus}), namun Cons ID (${pingCtx.consId}) & User Key belum terdaftar/aktif untuk layanan "${moduleName}" mode ${envModeText} (BPJS: "${bpjsErrMsg || 'Unauthorized'}"). Di BPJS Trustmark, User Key berbeda antara PCare vs Antrean FKTP dan antara Development vs Production — silakan gunakan User Key & Cons ID khusus ${moduleName} ${isDev ? 'Development' : 'Production'}.`;
         } else {
           diagnosticMessage = `Server BPJS (${lastTestedUrl}) merespons HTTP ${lastHttpStatus} (Kode BPJS ${effectiveErrorCode})${bpjsErrMsg ? `: ${bpjsErrMsg}` : ''}. Periksa Cons ID, Secret Key, User Key, atau header otorisasi.`;
         }
@@ -264,7 +393,7 @@ export async function POST(req: NextRequest) {
         faskes: actualNamaFaskes,
         kdFaskes: actualKdFaskes,
         module: moduleName,
-        consId: actualConsId,
+        consId: pingCtx.consId,
         baseUrl: targetBaseUrl,
         endpointTested: lastTestedUrl,
         httpStatus: lastHttpStatus || 503,
@@ -282,27 +411,62 @@ export async function POST(req: NextRequest) {
         response: resPayload,
         metadata: bpjsMeta,
         metaData: bpjsMeta,
-        headers: requestHeaders,
+        headers: pingCtx.safeHeaders,
       });
     }
 
     if (action === 'verify_peserta') {
+      if (!sessionUser) {
+        const clientIp = getClientIp(req);
+        if (!checkRateLimit(`kiosk_verify:${clientIp}`, 20, 60 * 1000)) {
+          return NextResponse.json(
+            {
+              metaData: {
+                code: 429,
+                message: 'Terlalu banyak permintaan pengecekan peserta. Silakan tunggu sebentar.',
+              },
+              response: null,
+            },
+            { status: 429 }
+          );
+        }
+      }
+
       const { query } = payload || {};
-      const cleanQuery = (query || '').trim().replace(/\D/g, '');
-      const isOnline = body.isOnline === true;
-      const pcareBase =
-        body.baseUrl && String(body.baseUrl).includes('pcare')
-          ? String(body.baseUrl).replace(/\/+$/, '')
-          : body.environment === 'production'
+      const cleanQuery = String(query || '').trim().replace(/\D/g, '');
+      const isOnline = sessionUser ? body.isOnline === true : Boolean(dbCfg?.is_online) && body.isOnline === true;
+      const pcareCtx = buildServiceContext('pcare');
+      const fallbackPcareBase =
+        pcareCtx.environment === 'production'
           ? 'https://apijkn.bpjs-kesehatan.go.id/pcare-rest'
           : 'https://apijkn-dev.bpjs-kesehatan.go.id/pcare-rest-dev';
 
-      if (!cleanQuery) {
+      let pcareBase: string;
+      try {
+        const requestedBase =
+          sessionUser && body.baseUrl && String(body.baseUrl).includes('pcare')
+            ? body.baseUrl
+            : undefined;
+        pcareBase = validateBpjsOutboundUrl(requestedBase, fallbackPcareBase);
+      } catch (urlErr: unknown) {
         return NextResponse.json(
           {
-            metaData: { code: 400, message: 'Masukkan 16 digit NIK atau 13 digit No. Kartu BPJS.' },
+            metaData: {
+              code: 400,
+              message: urlErr instanceof BpjsUrlValidationError ? urlErr.message : 'Base URL PCare tidak valid.',
+            },
             response: null,
-            headers,
+          },
+          { status: 400 }
+        );
+      }
+
+      if (cleanQuery.length !== 13 && cleanQuery.length !== 16) {
+        return NextResponse.json(
+          {
+            metaData: { code: 400, message: 'Masukkan 16 digit NIK atau 13 digit No. Kartu BPJS yang valid.' },
+            response: null,
+            headers: pcareCtx.safeHeaders,
           },
           { status: 400 }
         );
@@ -314,19 +478,18 @@ export async function POST(req: NextRequest) {
           cleanQuery.length === 16
             ? [`/peserta/nik/${cleanQuery}`]
             : [`/peserta/${cleanQuery}`, `/peserta/noka/${cleanQuery}`];
-        const pcareHeaders = getHeadersForUrl(pcareBase);
 
         for (const endpointPath of candidatePaths) {
           const startTime = Date.now();
           try {
             const bpjsRes = await fetch(`${pcareBase}${endpointPath}`, {
               method: 'GET',
-              headers: pcareHeaders,
+              headers: pcareCtx.outboundHeaders,
               signal: AbortSignal.timeout(8000),
             });
             const bpjsData = await bpjsRes.json().catch(() => null);
             const decryptedPeserta = bpjsData?.response
-              ? decryptBpjsResponse(bpjsData.response, actualConsId, actualSecret, timestamp)
+              ? decryptBpjsResponse(bpjsData.response, pcareCtx.consId, pcareCtx.secretKey, pcareCtx.timestamp)
               : null;
 
             await mySqlDb.addBridgingLog({
@@ -334,7 +497,7 @@ export async function POST(req: NextRequest) {
               timestamp: new Date().toISOString(),
               endpoint: endpointPath,
               method: 'GET',
-              requestHeader: pcareHeaders,
+              requestHeader: pcareCtx.safeHeaders,
               requestPayload: { query: cleanQuery },
               responseStatus: bpjsRes.status,
               responsePayload: decryptedPeserta ? { ...bpjsData, response: decryptedPeserta } : (bpjsData || {}),
@@ -348,7 +511,7 @@ export async function POST(req: NextRequest) {
                 metaData: bpjsData.metaData || bpjsData.metadata || { code: 200, message: 'Peserta BPJS Ditemukan (API BPJS)' },
                 source: 'BPJS_BRIDGING_API',
                 response: { peserta: pesertaData },
-                headers: pcareHeaders,
+                headers: pcareCtx.safeHeaders,
               });
             }
 
@@ -380,10 +543,10 @@ export async function POST(req: NextRequest) {
                 nik: p.nik,
                 noKartu: p.no_bpjs,
                 nama: p.nama,
-                tglLahir: p.tgl_lahir,
+                tglLahir: sessionUser ? p.tgl_lahir : '',
                 jenisKelamin: p.jenis_kelamin,
-                noHp: p.no_hp,
-                alamat: p.alamat,
+                noHp: sessionUser ? p.no_hp : '',
+                alamat: sessionUser ? p.alamat : '',
                 statusPeserta: { keterangan: p.status_bpjs || 'AKTIF' },
                 provUmum: { kdProvider: actualKdFaskes, nmProvider: p.faskes_tingkat_1 || actualNamaFaskes },
                 jenisPeserta: p.jenis_peserta,
@@ -393,12 +556,12 @@ export async function POST(req: NextRequest) {
             headers,
           });
         }
-      } catch (dbErr: any) {
+      } catch (dbErr: unknown) {
         return NextResponse.json(
           {
             metaData: {
               code: 500,
-              message: `Gagal memeriksa data peserta: ${dbErr?.message || 'Server error'}`,
+              message: sanitizeErrorForClient(dbErr, 'Gagal memeriksa data peserta pada basis data faskes'),
             },
             response: null,
             headers,
@@ -423,19 +586,32 @@ export async function POST(req: NextRequest) {
 
     if (action === 'pcare_pendaftaran') {
       const isOnline = body.isOnline === true;
-      const pcareBase =
-        body.baseUrl && String(body.baseUrl).includes('pcare')
-          ? String(body.baseUrl).replace(/\/+$/, '')
-          : body.environment === 'production'
+      const pcareCtx = buildServiceContext('pcare');
+      const fallbackPcareBase =
+        pcareCtx.environment === 'production'
           ? 'https://apijkn.bpjs-kesehatan.go.id/pcare-rest'
           : 'https://apijkn-dev.bpjs-kesehatan.go.id/pcare-rest-dev';
+      let pcareBase: string;
+      try {
+        const requestedBase = body.baseUrl && String(body.baseUrl).includes('pcare') ? body.baseUrl : undefined;
+        pcareBase = validateBpjsOutboundUrl(requestedBase, fallbackPcareBase);
+      } catch (urlErr: unknown) {
+        return NextResponse.json(
+          {
+            metaData: {
+              code: 400,
+              message: urlErr instanceof BpjsUrlValidationError ? urlErr.message : 'Base URL PCare tidak valid.',
+            },
+          },
+          { status: 400 }
+        );
+      }
 
       let isBridged = false;
       let bpjsResponse: any = null;
       let responseStatus = isOnline ? 503 : 202;
 
       if (isOnline) {
-        const pcareHeaders = getHeadersForUrl(pcareBase);
         const rawPendaftaran = payload || {};
         const bpjsPendaftaranPayload = {
           kdProviderPeserta: rawPendaftaran.kdProviderPeserta || actualKdFaskes,
@@ -458,14 +634,14 @@ export async function POST(req: NextRequest) {
         try {
           const bpjsRes = await fetch(`${pcareBase}/pendaftaran`, {
             method: 'POST',
-            headers: pcareHeaders,
+            headers: pcareCtx.outboundHeaders,
             body: JSON.stringify(bpjsPendaftaranPayload),
             signal: AbortSignal.timeout(8000),
           });
           responseStatus = bpjsRes.status;
           const rawJson = await bpjsRes.json().catch(() => null);
           bpjsResponse = rawJson?.response
-            ? { ...rawJson, response: decryptBpjsResponse(rawJson.response, actualConsId, actualSecret, timestamp) }
+            ? { ...rawJson, response: decryptBpjsResponse(rawJson.response, pcareCtx.consId, pcareCtx.secretKey, pcareCtx.timestamp) }
             : rawJson;
           isBridged = bpjsRes.ok;
           if (isBridged) {
@@ -476,7 +652,7 @@ export async function POST(req: NextRequest) {
             timestamp: new Date().toISOString(),
             endpoint: '/pendaftaran',
             method: 'POST',
-            requestHeader: pcareHeaders,
+            requestHeader: pcareCtx.safeHeaders,
             requestPayload: bpjsPendaftaranPayload,
             responseStatus: bpjsRes.status,
             responsePayload: bpjsResponse || {},
@@ -489,7 +665,7 @@ export async function POST(req: NextRequest) {
             timestamp: new Date().toISOString(),
             endpoint: '/pendaftaran',
             method: 'POST',
-            requestHeader: pcareHeaders,
+            requestHeader: pcareCtx.safeHeaders,
             requestPayload: bpjsPendaftaranPayload,
             responseStatus: 503,
             responsePayload: bpjsResponse,
@@ -512,21 +688,35 @@ export async function POST(req: NextRequest) {
           status: isBridged ? 'BRIDGED_BPJS_OK' : isOnline ? 'BPJS_UNREACHABLE_SAVED_MYSQL' : 'PENDING_BRIDGING_MYSQL',
           bpjsResponse,
           responseStatus,
-          timestamp,
+          timestamp: pcareCtx.timestamp,
         },
-        headers,
+        headers: pcareCtx.safeHeaders,
       });
     }
 
     if (action === 'pcare_kunjungan' || action === 'pcare_rujukan') {
       const isReferral = action === 'pcare_rujukan';
       const isOnline = body.isOnline === true;
-      const pcareBase =
-        body.baseUrl && String(body.baseUrl).includes('pcare')
-          ? String(body.baseUrl).replace(/\/+$/, '')
-          : body.environment === 'production'
+      const pcareCtx = buildServiceContext('pcare');
+      const fallbackPcareBase =
+        pcareCtx.environment === 'production'
           ? 'https://apijkn.bpjs-kesehatan.go.id/pcare-rest'
           : 'https://apijkn-dev.bpjs-kesehatan.go.id/pcare-rest-dev';
+      let pcareBase: string;
+      try {
+        const requestedBase = body.baseUrl && String(body.baseUrl).includes('pcare') ? body.baseUrl : undefined;
+        pcareBase = validateBpjsOutboundUrl(requestedBase, fallbackPcareBase);
+      } catch (urlErr: unknown) {
+        return NextResponse.json(
+          {
+            metaData: {
+              code: 400,
+              message: urlErr instanceof BpjsUrlValidationError ? urlErr.message : 'Base URL PCare tidak valid.',
+            },
+          },
+          { status: 400 }
+        );
+      }
 
       const visitPayload = payload || {};
       let isBridged = false;
@@ -537,7 +727,6 @@ export async function POST(req: NextRequest) {
 
       if (isOnline) {
         const endpointPath = '/kunjungan';
-        const pcareHeaders = getHeadersForUrl(pcareBase);
         const tglWib = getTodayWibDDMMYYYY();
         const kdStatusPulangBpjs =
           isReferral || visitPayload.statusPulang === '2'
@@ -562,7 +751,7 @@ export async function POST(req: NextRequest) {
           lingkarPerut: Number(visitPayload.lingkarPerut) || 0,
           kdStatusPulang: kdStatusPulangBpjs,
           tglPulang: tglWib,
-          kdDokter: visitPayload.kdDokter || actualUserPcare || '001',
+          kdDokter: visitPayload.kdDokter || pcareCtx.userPcare || '001',
           kdDiag1: visitPayload.kdDiag1 || visitPayload.kdDiag || 'R51',
           kdDiag2: null,
           kdDiag3: null,
@@ -587,14 +776,14 @@ export async function POST(req: NextRequest) {
         try {
           const bpjsRes = await fetch(`${pcareBase}${endpointPath}`, {
             method: 'POST',
-            headers: pcareHeaders,
+            headers: pcareCtx.outboundHeaders,
             body: JSON.stringify(bpjsKunjunganPayload),
             signal: AbortSignal.timeout(8000),
           });
           httpCode = bpjsRes.status;
           const rawJson = await bpjsRes.json().catch(() => null);
           const decryptedResp = rawJson?.response
-            ? decryptBpjsResponse(rawJson.response, actualConsId, actualSecret, timestamp)
+            ? decryptBpjsResponse(rawJson.response, pcareCtx.consId, pcareCtx.secretKey, pcareCtx.timestamp)
             : null;
           bpjsResponse = decryptedResp ? { ...rawJson, response: decryptedResp } : rawJson;
           isBridged = bpjsRes.ok;
@@ -602,7 +791,6 @@ export async function POST(req: NextRequest) {
             await persistBpjsOnlineStatus(true);
           }
 
-          // Ambil noKunjungan / noRujukan resmi dari response API BPJS bila tersedia
           const respData = decryptedResp || bpjsResponse?.response;
           const respMessage = respData?.message || respData?.noKunjungan || null;
           if (typeof respMessage === 'string' && respMessage.trim()) {
@@ -619,7 +807,7 @@ export async function POST(req: NextRequest) {
             timestamp: new Date().toISOString(),
             endpoint: endpointPath,
             method: 'POST',
-            requestHeader: pcareHeaders,
+            requestHeader: pcareCtx.safeHeaders,
             requestPayload: bpjsKunjunganPayload,
             responseStatus: bpjsRes.status,
             responsePayload: bpjsResponse || {},
@@ -633,7 +821,7 @@ export async function POST(req: NextRequest) {
             timestamp: new Date().toISOString(),
             endpoint: endpointPath,
             method: 'POST',
-            requestHeader: pcareHeaders,
+            requestHeader: pcareCtx.safeHeaders,
             requestPayload: bpjsKunjunganPayload,
             responseStatus: 503,
             responsePayload: bpjsResponse,
@@ -691,7 +879,7 @@ export async function POST(req: NextRequest) {
       if (!saved.success) {
         return NextResponse.json(
           {
-            metaData: { code: 500, message: saved.error || 'Gagal menyimpan kunjungan PCare' },
+            metaData: { code: 500, message: sanitizeErrorForClient(saved.error, 'Gagal menyimpan kunjungan PCare') },
             response: null,
             headers,
           },
@@ -725,13 +913,47 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === 'antrean_add' || action === 'antrean_updatewaktu' || action === 'antrean_batal') {
-      const isOnline = body.isOnline === true;
-      const antreanBase =
-        body.baseUrl && String(body.baseUrl).includes('antrean')
-          ? String(body.baseUrl).replace(/\/+$/, '')
-          : body.environment === 'production'
+      if (action === 'antrean_add' && !sessionUser) {
+        const clientIp = getClientIp(req);
+        if (!checkRateLimit(`kiosk_antrean_add:${clientIp}`, 30, 60 * 1000)) {
+          return NextResponse.json(
+            {
+              metaData: {
+                code: 429,
+                message: 'Batas pendaftaran antrean sementara tercapai. Silakan tunggu sebentar.',
+              },
+              response: null,
+            },
+            { status: 429 }
+          );
+        }
+      }
+
+      const isOnline = sessionUser ? body.isOnline === true : Boolean(dbCfg?.is_online) && body.isOnline === true;
+      const antrolCtx = buildServiceContext('antrol');
+      const fallbackAntreanBase =
+        antrolCtx.environment === 'production'
           ? 'https://apijkn.bpjs-kesehatan.go.id/antreanfktp'
           : 'https://apijkn-dev.bpjs-kesehatan.go.id/antreanfktp_dev';
+
+      let antreanBase: string;
+      try {
+        const requestedBase =
+          sessionUser && body.baseUrl && String(body.baseUrl).includes('antrean')
+            ? body.baseUrl
+            : undefined;
+        antreanBase = validateBpjsOutboundUrl(requestedBase, fallbackAntreanBase);
+      } catch (urlErr: unknown) {
+        return NextResponse.json(
+          {
+            metaData: {
+              code: 400,
+              message: urlErr instanceof BpjsUrlValidationError ? urlErr.message : 'Base URL Antrean tidak valid.',
+            },
+          },
+          { status: 400 }
+        );
+      }
       const isAntreanFktp = antreanBase.includes('antreanfktp');
       const rawPayload = payload || {};
       const todayWib = getTodayWibYYYYMMDD();
@@ -769,7 +991,6 @@ export async function POST(req: NextRequest) {
           : rawPayload;
         candidateCalls = [{ path: '/antrean/batal', body: batalPayload }];
       } else {
-        // antrean_updatewaktu (RS) vs antrean/panggil (FKTP)
         if (isAntreanFktp) {
           candidateCalls = [
             {
@@ -800,8 +1021,8 @@ export async function POST(req: NextRequest) {
               code: 202,
               message: 'Belum terhubung ke API BPJS — Transaksi tersimpan di sistem.',
             },
-            response: { isBridged: false, timestamp },
-            headers,
+            response: { isBridged: false, timestamp: antrolCtx.timestamp },
+            headers: antrolCtx.safeHeaders,
           },
           { status: 202 }
         );
@@ -816,14 +1037,14 @@ export async function POST(req: NextRequest) {
         try {
           const bpjsRes = await fetch(`${antreanBase}${call.path}`, {
             method: 'POST',
-            headers,
+            headers: antrolCtx.outboundHeaders,
             body: JSON.stringify(call.body),
             signal: AbortSignal.timeout(8000),
           });
           lastRes = bpjsRes;
           const rawJson = await bpjsRes.json().catch(() => null);
           lastData = rawJson?.response
-            ? { ...rawJson, response: decryptBpjsResponse(rawJson.response, actualConsId, actualSecret, timestamp) }
+            ? { ...rawJson, response: decryptBpjsResponse(rawJson.response, antrolCtx.consId, antrolCtx.secretKey, antrolCtx.timestamp) }
             : rawJson;
 
           if (bpjsRes.ok) {
@@ -834,7 +1055,7 @@ export async function POST(req: NextRequest) {
                 response: lastData?.response || lastData,
                 endpointUsed: `${antreanBase}${call.path}`,
                 durationMs: Date.now() - startTime,
-                headers,
+                headers: antrolCtx.safeHeaders,
               },
               { status: bpjsRes.status }
             );
@@ -855,7 +1076,7 @@ export async function POST(req: NextRequest) {
             metaData: lastData?.metaData || lastData?.metadata || { code: lastRes.status, message: lastRes.statusText },
             response: lastData?.response || lastData,
             durationMs: Date.now() - startTime,
-            headers,
+            headers: antrolCtx.safeHeaders,
           },
           { status: lastRes.status }
         );
@@ -869,7 +1090,7 @@ export async function POST(req: NextRequest) {
           },
           response: null,
           durationMs: Date.now() - startTime,
-          headers,
+          headers: antrolCtx.safeHeaders,
         },
         { status: 503 }
       );
@@ -965,27 +1186,48 @@ export async function POST(req: NextRequest) {
       }
 
       const envIsProd =
-        body.environment === 'production' ||
-        (body.baseUrl && !String(body.baseUrl).includes('dev') && !String(body.baseUrl).includes('tester')) ||
-        (dbCfg?.environment === 'production');
+        body.environment === 'tester'
+          ? false
+          : body.environment === 'production' ||
+            (Boolean(body.baseUrl) &&
+              !String(body.baseUrl).includes('dev') &&
+              !String(body.baseUrl).includes('tester')) ||
+            dbCfg?.environment !== 'tester';
 
-      const antreanBase =
-        body.baseUrl && String(body.baseUrl).includes('antrean')
-          ? String(body.baseUrl).replace(/\/+$/, '')
-          : envIsProd
-          ? 'https://apijkn.bpjs-kesehatan.go.id/antreanfktp'
-          : 'https://apijkn-dev.bpjs-kesehatan.go.id/antreanfktp_dev';
+      const resolvedSyncEnv = envIsProd ? 'production' : 'tester';
+      const antrolSyncCtx = buildServiceContext('antrol', resolvedSyncEnv);
+      const pcareSyncCtx = buildServiceContext('pcare', resolvedSyncEnv);
 
-      const pcareBase =
-        body.baseUrl && String(body.baseUrl).includes('pcare')
-          ? String(body.baseUrl).replace(/\/+$/, '')
-          : envIsProd
-          ? 'https://apijkn.bpjs-kesehatan.go.id/pcare-rest'
-          : 'https://apijkn-dev.bpjs-kesehatan.go.id/pcare-rest-dev';
+      const fallbackAntreanBase = envIsProd
+        ? 'https://apijkn.bpjs-kesehatan.go.id/antreanfktp'
+        : 'https://apijkn-dev.bpjs-kesehatan.go.id/antreanfktp_dev';
+
+      const fallbackPcareBase = envIsProd
+        ? 'https://apijkn.bpjs-kesehatan.go.id/pcare-rest'
+        : 'https://apijkn-dev.bpjs-kesehatan.go.id/pcare-rest-dev';
+
+      let antreanBase: string;
+      let pcareBase: string;
+      try {
+        const reqAntrean = body.baseUrl && String(body.baseUrl).includes('antrean') ? body.baseUrl : undefined;
+        const reqPcare = body.baseUrl && String(body.baseUrl).includes('pcare') ? body.baseUrl : undefined;
+        antreanBase = validateBpjsOutboundUrl(reqAntrean, fallbackAntreanBase);
+        pcareBase = validateBpjsOutboundUrl(reqPcare, fallbackPcareBase);
+      } catch (urlErr: unknown) {
+        return NextResponse.json(
+          {
+            metaData: {
+              code: 400,
+              message: urlErr instanceof BpjsUrlValidationError ? urlErr.message : 'Base URL sinkronisasi tidak valid.',
+            },
+          },
+          { status: 400 }
+        );
+      }
 
       const isAntreanFktp = antreanBase.includes('antreanfktp');
-      const antreanHeaders = getHeadersForUrl(antreanBase);
-      const pcareHeaders = getHeadersForUrl(pcareBase);
+      const antreanHeaders = antrolSyncCtx.outboundHeaders;
+      const pcareHeaders = pcareSyncCtx.outboundHeaders;
 
       const results: Array<{
         type: 'ANTREAN' | 'PCARE';
@@ -1078,7 +1320,7 @@ export async function POST(req: NextRequest) {
           });
           const rawJson = await bpjsRes.json().catch(() => null);
           const parsedData = rawJson?.response
-            ? { ...rawJson, response: decryptBpjsResponse(rawJson.response, actualConsId, actualSecret, timestamp) }
+            ? { ...rawJson, response: decryptBpjsResponse(rawJson.response, antrolSyncCtx.consId, antrolSyncCtx.secretKey, antrolSyncCtx.timestamp) }
             : rawJson;
 
           const metaObj = parsedData?.metaData || parsedData?.metadata || {};
@@ -1093,7 +1335,7 @@ export async function POST(req: NextRequest) {
             timestamp: new Date().toISOString(),
             endpoint: `${endpointPath} (Auto-Sync)`,
             method: 'POST',
-            requestHeader: antreanHeaders,
+            requestHeader: antrolSyncCtx.safeHeaders,
             requestPayload: reqBody,
             responseStatus: Number.isNaN(metaCodeNum) ? bpjsRes.status : metaCodeNum,
             responsePayload: parsedData || {},
@@ -1162,7 +1404,7 @@ export async function POST(req: NextRequest) {
             timestamp: new Date().toISOString(),
             endpoint: `${endpointPath} (Auto-Sync)`,
             method: 'POST',
-            requestHeader: antreanHeaders,
+            requestHeader: antrolSyncCtx.safeHeaders,
             requestPayload: reqBody,
             responseStatus: 503,
             responsePayload: { error: err?.message || 'Timeout menghubungi Web Service Antrean BPJS' },
@@ -1222,7 +1464,7 @@ export async function POST(req: NextRequest) {
           lingkarPerut: 0,
           kdStatusPulang: kdStatusPulangBpjs,
           tglPulang: toDDMMYYYY(tglDaftarDate),
-          kdDokter: actualUserPcare || '001',
+          kdDokter: pcareSyncCtx.userPcare || '001',
           kdDiag1: v.diagnosaKode || 'R51',
           kdDiag2: null,
           kdDiag3: null,
@@ -1253,7 +1495,7 @@ export async function POST(req: NextRequest) {
           });
           const rawJson = await bpjsRes.json().catch(() => null);
           const decryptedResp = rawJson?.response
-            ? decryptBpjsResponse(rawJson.response, actualConsId, actualSecret, timestamp)
+            ? decryptBpjsResponse(rawJson.response, pcareSyncCtx.consId, pcareSyncCtx.secretKey, pcareSyncCtx.timestamp)
             : null;
           const bpjsResponse = decryptedResp ? { ...rawJson, response: decryptedResp } : rawJson;
 
@@ -1269,7 +1511,7 @@ export async function POST(req: NextRequest) {
             timestamp: new Date().toISOString(),
             endpoint: '/kunjungan (Auto-Sync)',
             method: 'POST',
-            requestHeader: pcareHeaders,
+            requestHeader: pcareSyncCtx.safeHeaders,
             requestPayload: bpjsKunjunganPayload,
             responseStatus: Number.isNaN(metaCodeNum) ? bpjsRes.status : metaCodeNum,
             responsePayload: bpjsResponse || {},
@@ -1330,7 +1572,7 @@ export async function POST(req: NextRequest) {
             timestamp: new Date().toISOString(),
             endpoint: '/kunjungan (Auto-Sync)',
             method: 'POST',
-            requestHeader: pcareHeaders,
+            requestHeader: pcareSyncCtx.safeHeaders,
             requestPayload: bpjsKunjunganPayload,
             responseStatus: 503,
             responsePayload: { error: err?.message || 'Timeout menghubungi Web Service PCare BPJS' },
@@ -1356,7 +1598,7 @@ export async function POST(req: NextRequest) {
         await mySqlDb.addSecurityLog({
           id: `sec-sync-${Date.now()}`,
           timestamp: new Date().toISOString(),
-          actor: actualUserPcare || 'Bridging Auto-Sync',
+          actor: pcareSyncCtx.userPcare || 'Bridging Auto-Sync',
           action: 'EXPORT',
           status: 'SUCCESS',
           details: `Sinkronisasi BPJS berhasil mengunggah ${uploadedTotal} data tertunda (${queuesUploaded} antrean, ${visitsUploaded} kunjungan PCare).`,
@@ -1390,14 +1632,14 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json(
       {
-        metaData: { code: 400, message: `Aksi bridging tidak dikenali: ${action || 'unknown'}` },
+        metaData: { code: 400, message: 'Aksi bridging tidak dikenali atau tidak diizinkan.' },
       },
       { status: 400 }
     );
-  } catch (error: any) {
+  } catch (error: unknown) {
     return NextResponse.json(
       {
-        metaData: { code: 500, message: error.message || 'Server Internal Error' },
+        metaData: { code: 500, message: sanitizeErrorForClient(error, 'Terjadi kesalahan internal server bridging') },
       },
       { status: 500 }
     );

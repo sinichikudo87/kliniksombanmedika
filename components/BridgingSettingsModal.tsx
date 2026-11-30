@@ -205,19 +205,22 @@ const BridgingSettingsModalInner: React.FC<{
     refreshPendingSyncStatus,
   } = useQueue();
 
-  const [consId, setConsId] = useState(bpjsConfig.consId);
-  const [secretKey, setSecretKey] = useState(bpjsConfig.secretKey);
-  const [userKey, setUserKey] = useState(bpjsConfig.userKey);
+  const [consIdPcare, setConsIdPcare] = useState(bpjsConfig.consIdPcare || bpjsConfig.consId || '24048');
+  const [secretKeyPcare, setSecretKeyPcare] = useState(bpjsConfig.secretKeyPcare || '');
+  const [userKeyPcare, setUserKeyPcare] = useState(bpjsConfig.userKeyPcare || '');
+  const [consIdAntrol, setConsIdAntrol] = useState(bpjsConfig.consIdAntrol || bpjsConfig.consId || '24048');
+  const [secretKeyAntrol, setSecretKeyAntrol] = useState(bpjsConfig.secretKeyAntrol || '');
+  const [userKeyAntrol, setUserKeyAntrol] = useState(bpjsConfig.userKeyAntrol || bpjsConfig.userKey || '');
   const [kdFaskes, setKdFaskes] = useState(bpjsConfig.kdFaskes);
   const [namaFaskes, setNamaFaskes] = useState(bpjsConfig.namaFaskes);
-  const [userPcareDev, setUserPcareDev] = useState(bpjsConfig.userPcareDev);
-  const [passPcareDev, setPassPcareDev] = useState(bpjsConfig.passPcareDev);
+  const [userPcareDev, setUserPcareDev] = useState(bpjsConfig.userPcareDev || '');
+  const [passPcareDev, setPassPcareDev] = useState(bpjsConfig.passPcareDev || '');
   const [emailFaskes, setEmailFaskes] = useState(bpjsConfig.emailFaskes);
   const [environment, setEnvironment] = useState<'tester' | 'production'>(bpjsConfig.environment);
   const isOnline = bpjsConfig.isOnline === true;
 
   const [customBaseUrl, setCustomBaseUrl] = useState<string | null>(null);
-  const baseUrl = customBaseUrl !== null ? customBaseUrl : (bpjsConfig.baseUrl || 'https://apijkn-dev.bpjs-kesehatan.go.id/antreanfktp_dev');
+  const baseUrl = customBaseUrl !== null ? customBaseUrl : (bpjsConfig.baseUrl || 'https://apijkn.bpjs-kesehatan.go.id/antreanfktp');
   const setBaseUrl = (val: string) => setCustomBaseUrl(val);
 
   const [isManualCustomInput, setIsManualCustomInput] = useState(false);
@@ -229,21 +232,28 @@ const BridgingSettingsModalInner: React.FC<{
   const [isTestingPing, setIsTestingPing] = useState(false);
   const [isDownloadingExcel, setIsDownloadingExcel] = useState(false);
   const [pingResult, setPingResult] = useState<any>(null);
+  const [sandboxService, setSandboxService] = useState<'antrol' | 'pcare'>('antrol');
   const [sandboxHeaders, setSandboxHeaders] = useState<Record<string, string> | null>(null);
 
+  const buildEditableOverrides = () => ({
+    consId: consIdAntrol || consIdPcare,
+    consIdPcare,
+    consIdAntrol,
+    ...(secretKeyPcare.trim() ? { secretKeyPcare: secretKeyPcare.trim() } : {}),
+    ...(userKeyPcare.trim() ? { userKeyPcare: userKeyPcare.trim() } : {}),
+    ...(secretKeyAntrol.trim() ? { secretKey: secretKeyAntrol.trim(), secretKeyAntrol: secretKeyAntrol.trim() } : {}),
+    ...(userKeyAntrol.trim() ? { userKey: userKeyAntrol.trim(), userKeyAntrol: userKeyAntrol.trim() } : {}),
+    kdFaskes,
+    namaFaskes,
+    userPcareDev,
+    ...(passPcareDev.trim() ? { passPcareDev: passPcareDev.trim() } : {}),
+    emailFaskes,
+    environment,
+    baseUrl,
+  });
+
   const handleSave = async () => {
-    const nextCfg = {
-      consId,
-      secretKey,
-      userKey,
-      kdFaskes,
-      namaFaskes,
-      userPcareDev,
-      passPcareDev,
-      emailFaskes,
-      environment,
-      baseUrl,
-    };
+    const nextCfg = buildEditableOverrides();
     updateBpjsConfig(nextCfg);
     setIsTestingPing(true);
     try {
@@ -267,10 +277,10 @@ const BridgingSettingsModalInner: React.FC<{
     }
   };
 
-  const handleDownloadExcel = () => {
+  const handleDownloadExcel = async () => {
     setIsDownloadingExcel(true);
     try {
-      const ok = exportWsFktpExcel({
+      const ok = await exportWsFktpExcel({
         customBaseUrl: customWsDomain,
         namaFaskes,
         kdFaskes,
@@ -293,18 +303,7 @@ const BridgingSettingsModalInner: React.FC<{
     setIsTestingPing(true);
     setPingResult(null);
     try {
-      const res = await testBridgingPing({
-        consId,
-        secretKey,
-        userKey,
-        kdFaskes,
-        namaFaskes,
-        userPcareDev,
-        passPcareDev,
-        emailFaskes,
-        baseUrl,
-        environment,
-      });
+      const res = await testBridgingPing(buildEditableOverrides());
       setPingResult(res);
       if (res && res.success) {
         const matched = BPJS_BRIDGING_ENDPOINT_OPTIONS.find((o) => o.value === baseUrl);
@@ -330,21 +329,7 @@ const BridgingSettingsModalInner: React.FC<{
   };
 
   const handleManualSyncPending = async () => {
-    const res = await syncPendingToBpjs(
-      {
-        consId,
-        secretKey,
-        userKey,
-        kdFaskes,
-        namaFaskes,
-        userPcareDev,
-        passPcareDev,
-        emailFaskes,
-        baseUrl,
-        environment,
-      },
-      { silent: false }
-    );
+    const res = await syncPendingToBpjs(buildEditableOverrides(), { silent: false });
     if (!res.dbConnected) {
       showSwalError('Penyimpanan server belum aktif di pratinjau cloud ini. Uji pada server VPS faskes.', 'Penyimpanan Belum Siap');
     } else if (res.totalPendingBefore === 0) {
@@ -356,13 +341,33 @@ const BridgingSettingsModalInner: React.FC<{
     }
   };
 
-  const handleGenerateSandboxSignature = async () => {
-    const headers = await getBpjsHeaders({
-      ...bpjsConfig,
-      consId,
-      secretKey,
-      userKey,
-    });
+  const handleGenerateSandboxSignature = async (svcOverride?: 'antrol' | 'pcare') => {
+    const targetSvc = svcOverride || sandboxService;
+    try {
+      const res = await fetch('/api/bpjs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'generate_headers',
+          service: targetSvc,
+          ...buildEditableOverrides(),
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (json?.headers) {
+        setSandboxHeaders(json.headers);
+        return;
+      }
+    } catch {
+      // fallback below
+    }
+    const headers = await getBpjsHeaders(
+      {
+        ...bpjsConfig,
+        ...buildEditableOverrides(),
+      },
+      targetSvc
+    );
     setSandboxHeaders(headers);
   };
 
@@ -559,7 +564,8 @@ const BridgingSettingsModalInner: React.FC<{
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            {/* Identitas Faskes & Mode Lingkungan */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
               <div>
                 <label className="block font-bold text-slate-700 mb-1">Nama Faskes</label>
                 <input
@@ -571,62 +577,12 @@ const BridgingSettingsModalInner: React.FC<{
               </div>
 
               <div>
-                <label className="block font-bold text-slate-700 mb-1">Kode Faskes (KD Faskes)</label>
+                <label className="block font-bold text-slate-700 mb-1">Kode Faskes (KD)</label>
                 <input
                   type="text"
                   value={kdFaskes}
                   onChange={(e) => setKdFaskes(e.target.value)}
                   className="w-full py-2 px-3 border border-slate-300 rounded-xl font-mono focus:border-emerald-600"
-                />
-              </div>
-
-              <div>
-                <label className="block font-bold text-slate-700 mb-1">Consumer ID (Cons ID)</label>
-                <input
-                  type="text"
-                  value={consId}
-                  onChange={(e) => setConsId(e.target.value)}
-                  className="w-full py-2 px-3 border border-slate-300 rounded-xl font-mono focus:border-emerald-600"
-                />
-              </div>
-
-              <div>
-                <label className="block font-bold text-slate-700 mb-1">Secret Key</label>
-                <input
-                  type="text"
-                  value={secretKey}
-                  onChange={(e) => setSecretKey(e.target.value)}
-                  className="w-full py-2 px-3 border border-slate-300 rounded-xl font-mono focus:border-emerald-600"
-                />
-              </div>
-
-              <div className="sm:col-span-2">
-                <label className="block font-bold text-slate-700 mb-1">User Key (Antrean Web Service)</label>
-                <input
-                  type="text"
-                  value={userKey}
-                  onChange={(e) => setUserKey(e.target.value)}
-                  className="w-full py-2 px-3 border border-slate-300 rounded-xl font-mono focus:border-emerald-600"
-                />
-              </div>
-
-              <div>
-                <label className="block font-bold text-slate-700 mb-1">Username PCare Dev</label>
-                <input
-                  type="text"
-                  value={userPcareDev}
-                  onChange={(e) => setUserPcareDev(e.target.value)}
-                  className="w-full py-2 px-3 border border-slate-300 rounded-xl font-mono"
-                />
-              </div>
-
-              <div>
-                <label className="block font-bold text-slate-700 mb-1">Password PCare Dev</label>
-                <input
-                  type="text"
-                  value={passPcareDev}
-                  onChange={(e) => setPassPcareDev(e.target.value)}
-                  className="w-full py-2 px-3 border border-slate-300 rounded-xl font-mono"
                 />
               </div>
 
@@ -642,26 +598,26 @@ const BridgingSettingsModalInner: React.FC<{
 
               <div>
                 <label className="block font-bold text-slate-700 mb-1">Lingkungan (Mode Koneksi)</label>
-                <label className="flex flex-wrap items-center justify-between gap-2 py-2 px-3 border border-slate-300 rounded-xl bg-slate-50/80 cursor-pointer select-none hover:border-emerald-500 transition-colors">
-                  <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                <label className="flex flex-wrap items-center justify-between gap-2 py-1.5 px-3 border border-slate-300 rounded-xl bg-slate-50/80 cursor-pointer select-none hover:border-emerald-500 transition-colors">
+                  <div className="flex flex-wrap items-center gap-1 min-w-0">
                     <span
-                      className={`text-[11px] font-bold px-2 py-0.5 rounded-md transition-colors ${
+                      className={`text-[10px] font-bold px-1.5 py-0.5 rounded-md transition-colors ${
                         environment === 'tester'
                           ? 'bg-amber-100 text-amber-800 border border-amber-300'
                           : 'text-slate-400'
                       }`}
                     >
-                      DEV / Tester
+                      DEV
                     </span>
                     <span className="text-slate-300 text-xs">/</span>
                     <span
-                      className={`text-[11px] font-bold px-2 py-0.5 rounded-md transition-colors ${
+                      className={`text-[10px] font-bold px-1.5 py-0.5 rounded-md transition-colors ${
                         environment === 'production'
                           ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
                           : 'text-slate-400'
                       }`}
                     >
-                      Production
+                      PROD
                     </span>
                   </div>
                   <div className="relative inline-flex items-center shrink-0">
@@ -672,8 +628,11 @@ const BridgingSettingsModalInner: React.FC<{
                       checked={environment === 'production'}
                       onChange={(e) => {
                         const newEnv: 'tester' | 'production' = e.target.checked ? 'production' : 'tester';
+                        const nextCons = newEnv === 'production' ? '24048' : '11495';
                         setEnvironment(newEnv);
                         setBaseUrl(resolveBpjsBaseUrlForEnv(baseUrl, newEnv));
+                        setConsIdPcare(nextCons);
+                        setConsIdAntrol(nextCons);
                       }}
                       className="sr-only peer"
                     />
@@ -687,6 +646,169 @@ const BridgingSettingsModalInner: React.FC<{
                   </div>
                 </label>
               </div>
+            </div>
+
+            {/* Dual Service Credentials: 1. PCARE vs 2. ANTROL */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              {/* Pelayanan 1: PCARE */}
+              <div className="p-4 rounded-2xl border border-emerald-200 bg-emerald-50/40 space-y-3">
+                <div className="flex items-center justify-between gap-2 pb-2 border-b border-emerald-200/80">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="w-7 h-7 rounded-lg bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                      <Stethoscope className="w-4 h-4" />
+                    </span>
+                    <div className="min-w-0">
+                      <h4 className="font-bold text-slate-900 text-xs">1. Kredensial Pelayanan PCARE</h4>
+                      <p className="text-[10px] text-slate-600">Primary Care FKTP (Pendaftaran, Kunjungan, Rujukan)</p>
+                    </div>
+                  </div>
+                  <span className="px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-800 border border-emerald-200 font-mono text-[10px] font-bold shrink-0">
+                    PCARE
+                  </span>
+                </div>
+
+                <div className="space-y-2.5">
+                  <div>
+                    <label className="block font-bold text-slate-700 mb-1">Consumer ID (Cons ID PCare)</label>
+                    <input
+                      type="text"
+                      value={consIdPcare}
+                      onChange={(e) => setConsIdPcare(e.target.value)}
+                      placeholder="Cons ID PCare..."
+                      className="w-full py-2 px-3 border border-slate-300 rounded-xl font-mono bg-white focus:border-emerald-600"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block font-bold text-slate-700 mb-1">Secret Key (PCare)</label>
+                    <input
+                      type="password"
+                      value={secretKeyPcare}
+                      onChange={(e) => setSecretKeyPcare(e.target.value)}
+                      placeholder={
+                        bpjsConfig.hasSecretKeyPcare || bpjsConfig.hasSecretKey
+                          ? `Tersimpan di server (${bpjsConfig.secretKeyPcareMasked || bpjsConfig.secretKeyMasked || '••••'})`
+                          : 'Masukkan Secret Key PCare...'
+                      }
+                      className="w-full py-2 px-3 border border-slate-300 rounded-xl font-mono bg-white focus:border-emerald-600"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block font-bold text-slate-700 mb-1">User Key (PCare)</label>
+                    <input
+                      type="password"
+                      value={userKeyPcare}
+                      onChange={(e) => setUserKeyPcare(e.target.value)}
+                      placeholder={
+                        bpjsConfig.hasUserKeyPcare
+                          ? `Tersimpan di server (${bpjsConfig.userKeyPcareMasked || '••••'})`
+                          : 'Masukkan User Key PCare...'
+                      }
+                      className="w-full py-2 px-3 border border-slate-300 rounded-xl font-mono bg-white focus:border-emerald-600"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                    <div>
+                      <label className="block font-bold text-slate-700 mb-1">Username PCare (Opsional)</label>
+                      <input
+                        type="text"
+                        value={userPcareDev}
+                        onChange={(e) => setUserPcareDev(e.target.value)}
+                        placeholder="Username PCare FKTP..."
+                        className="w-full py-2 px-3 border border-slate-300 rounded-xl font-mono bg-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-bold text-slate-700 mb-1">Password PCare (Opsional)</label>
+                      <input
+                        type="password"
+                        value={passPcareDev}
+                        onChange={(e) => setPassPcareDev(e.target.value)}
+                        placeholder={
+                          bpjsConfig.hasPassPcare
+                            ? `Tersimpan (${bpjsConfig.passPcareMasked || '••••'})`
+                            : 'Password PCare...'
+                        }
+                        className="w-full py-2 px-3 border border-slate-300 rounded-xl font-mono bg-white"
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Pelayanan 2: ANTROL */}
+              <div className="p-4 rounded-2xl border border-teal-200 bg-teal-50/40 space-y-3 flex flex-col justify-between">
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between gap-2 pb-2 border-b border-teal-200/80">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="w-7 h-7 rounded-lg bg-teal-600 text-white flex items-center justify-center shrink-0">
+                        <Smartphone className="w-4 h-4" />
+                      </span>
+                      <div className="min-w-0">
+                        <h4 className="font-bold text-slate-900 text-xs">2. Kredensial Pelayanan ANTROL</h4>
+                        <p className="text-[10px] text-slate-600">Antrean Online FKTP &amp; Mobile JKN (Task ID 1–7)</p>
+                      </div>
+                    </div>
+                    <span className="px-2 py-0.5 rounded-md bg-teal-100 text-teal-800 border border-teal-200 font-mono text-[10px] font-bold shrink-0">
+                      ANTROL
+                    </span>
+                  </div>
+
+                  <div>
+                    <label className="block font-bold text-slate-700 mb-1">Consumer ID (Cons ID ANTROL)</label>
+                    <input
+                      type="text"
+                      value={consIdAntrol}
+                      onChange={(e) => setConsIdAntrol(e.target.value)}
+                      placeholder="Cons ID ANTROL..."
+                      className="w-full py-2 px-3 border border-slate-300 rounded-xl font-mono bg-white focus:border-teal-600"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block font-bold text-slate-700 mb-1">Secret Key (ANTROL)</label>
+                    <input
+                      type="password"
+                      value={secretKeyAntrol}
+                      onChange={(e) => setSecretKeyAntrol(e.target.value)}
+                      placeholder={
+                        bpjsConfig.hasSecretKeyAntrol || bpjsConfig.hasSecretKey
+                          ? `Tersimpan di server (${bpjsConfig.secretKeyAntrolMasked || bpjsConfig.secretKeyMasked || '••••'})`
+                          : 'Masukkan Secret Key ANTROL...'
+                      }
+                      className="w-full py-2 px-3 border border-slate-300 rounded-xl font-mono bg-white focus:border-teal-600"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block font-bold text-slate-700 mb-1">User Key (ANTROL)</label>
+                    <input
+                      type="password"
+                      value={userKeyAntrol}
+                      onChange={(e) => setUserKeyAntrol(e.target.value)}
+                      placeholder={
+                        bpjsConfig.hasUserKeyAntrol
+                          ? `Tersimpan di server (${bpjsConfig.userKeyAntrolMasked || bpjsConfig.userKeyMasked || '••••'})`
+                          : 'Masukkan User Key ANTROL...'
+                      }
+                      className="w-full py-2 px-3 border border-slate-300 rounded-xl font-mono bg-white focus:border-teal-600"
+                    />
+                  </div>
+                </div>
+
+                <div className="p-2.5 rounded-xl bg-white/90 border border-teal-200/70 text-[10px] text-slate-600 leading-relaxed">
+                  <strong className="text-teal-900">Pemisahan Header Otomatis:</strong> Pemanggilan endpoint{' '}
+                  <span className="font-mono font-semibold text-emerald-700">PCare</span> dan{' '}
+                  <span className="font-mono font-semibold text-teal-700">Antrean Online</span> otomatis menggunakan pasangan{' '}
+                  <span className="font-mono">X-cons-id</span>, <span className="font-mono">X-signature</span>, dan{' '}
+                  <span className="font-mono">user_key</span> masing-masing pelayanan.
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
 
               {/* Endpoint Base URL Select Option & Modul Info */}
               <div className="sm:col-span-2 space-y-2 bg-slate-50 p-3.5 rounded-2xl border border-slate-200">
@@ -1710,11 +1832,40 @@ const BridgingSettingsModalInner: React.FC<{
         {activeTab === 'SANDBOX' && (
           <div className="space-y-4 overflow-y-auto pr-1 flex-1 text-xs">
             <div className="bg-slate-900 text-slate-100 rounded-2xl p-4 font-mono space-y-3">
-              <div className="flex items-center justify-between pb-2 border-b border-slate-800">
-                <span className="text-emerald-400 font-bold">Standard Header HTTP BPJS Bridging:</span>
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800">
+                <div className="flex items-center gap-2">
+                  <span className="text-emerald-400 font-bold">Standard Header HTTP BPJS Bridging:</span>
+                  <div className="inline-flex rounded-lg bg-slate-800 p-0.5 border border-slate-700">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSandboxService('antrol');
+                        handleGenerateSandboxSignature('antrol');
+                      }}
+                      className={`px-2 py-0.5 rounded text-[10px] font-bold cursor-pointer ${
+                        sandboxService === 'antrol' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      ANTROL
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSandboxService('pcare');
+                        handleGenerateSandboxSignature('pcare');
+                      }}
+                      className={`px-2 py-0.5 rounded text-[10px] font-bold cursor-pointer ${
+                        sandboxService === 'pcare' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      PCARE
+                    </button>
+                  </div>
+                </div>
                 <button
-                  onClick={handleGenerateSandboxSignature}
-                  className="text-xs text-slate-400 hover:text-white flex items-center gap-1"
+                  type="button"
+                  onClick={() => handleGenerateSandboxSignature()}
+                  className="text-xs text-slate-400 hover:text-white flex items-center gap-1 cursor-pointer"
                 >
                   <RefreshCw className="w-3.5 h-3.5" /> Generate Ulang
                 </button>

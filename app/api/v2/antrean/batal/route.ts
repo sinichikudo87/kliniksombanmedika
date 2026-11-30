@@ -1,12 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getMySqlPool } from '@/lib/mysql-db';
+import { requireWsFktpOrStaff, sanitizeErrorForClient } from '@/lib/server-auth';
 
 export async function POST(req: NextRequest) {
   try {
-    const body = await req.json().catch(() => ({}));
-    const { kodebooking, keterangan } = body;
+    const auth = await requireWsFktpOrStaff(req);
+    if (!auth.ok) return auth.response;
 
-    if (!kodebooking) {
+    const body = await req.json().catch(() => ({}));
+    const { kodebooking } = body;
+
+    if (!kodebooking || typeof kodebooking !== 'string') {
       return NextResponse.json(
         { metadata: { code: 400, message: 'Parameter kodebooking wajib diisi' } },
         { status: 400 }
@@ -21,7 +25,7 @@ export async function POST(req: NextRequest) {
 
     if (result.affectedRows === 0) {
       return NextResponse.json(
-        { metadata: { code: 404, message: `Antrean ${kodebooking} tidak ditemukan` } },
+        { metadata: { code: 404, message: 'Antrean dengan kode tersebut tidak ditemukan' } },
         { status: 404 }
       );
     }
@@ -32,8 +36,11 @@ export async function POST(req: NextRequest) {
         message: 'Antrean Versi 2 Berhasil Dibatalkan',
       },
     });
-  } catch (err: any) {
-    return NextResponse.json({ metadata: { code: 500, message: 'Server Error: ' + err.message } }, { status: 500 });
+  } catch (err: unknown) {
+    return NextResponse.json(
+      { metadata: { code: 500, message: sanitizeErrorForClient(err, 'Terjadi kesalahan server') } },
+      { status: 500 }
+    );
   }
 }
 

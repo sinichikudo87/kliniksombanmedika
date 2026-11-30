@@ -1,8 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getMySqlPool } from '@/lib/mysql-db';
+import { requireWsFktpOrStaff, sanitizeErrorForClient } from '@/lib/server-auth';
 
-async function handleStatusV2(kodepoli?: string | null, tanggalperiksa?: string | null) {
+async function handleStatusV2(req: NextRequest, kodepoli?: string | null, tanggalperiksa?: string | null) {
   try {
+    const auth = await requireWsFktpOrStaff(req);
+    if (!auth.ok) return auth.response;
+
     const tgl = tanggalperiksa || new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' });
     const pool = getMySqlPool();
 
@@ -62,18 +66,21 @@ async function handleStatusV2(kodepoli?: string | null, tanggalperiksa?: string 
         message: 'OK',
       },
     });
-  } catch (err: any) {
-    return NextResponse.json({ metadata: { code: 500, message: 'Server Error: ' + err.message } }, { status: 500 });
+  } catch (err: unknown) {
+    return NextResponse.json(
+      { metadata: { code: 500, message: sanitizeErrorForClient(err, 'Terjadi kesalahan server') } },
+      { status: 500 }
+    );
   }
 }
 
 export async function POST(req: NextRequest) {
   const body = await req.json().catch(() => ({}));
-  return handleStatusV2(body.kodepoli, body.tanggalperiksa);
+  return handleStatusV2(req, body.kodepoli, body.tanggalperiksa);
 }
 
 export async function GET(req: NextRequest) {
   const kodepoli = req.nextUrl.searchParams.get('kodepoli');
   const tanggalperiksa = req.nextUrl.searchParams.get('tanggalperiksa');
-  return handleStatusV2(kodepoli, tanggalperiksa);
+  return handleStatusV2(req, kodepoli, tanggalperiksa);
 }

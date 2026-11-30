@@ -1,8 +1,39 @@
 import mysql from 'mysql2/promise';
+import crypto from 'crypto';
 import { QueueItem, Patient, BpjsBridgingConfig, AuditSecurityLog, BridgingLog, PoliInfo } from '@/types/queue';
 import { INDONESIA_REFERRAL_HOSPITALS, ReferralHospital } from '@/lib/indonesia-hospitals';
 import fs from 'fs';
 import path from 'path';
+import { getEnvBpjsDefaults, readServerBpjsCredentialsStore } from '@/lib/bpjs-server-config';
+
+export function hashPassword(plainPassword: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(plainPassword, salt, 64).toString('hex');
+  return `scrypt$${salt}$${derived}`;
+}
+
+export function verifyPassword(plainPassword: string, storedHash?: string | null): boolean {
+  if (!plainPassword || !storedHash) return false;
+  if (storedHash.startsWith('scrypt$')) {
+    const parts = storedHash.split('$');
+    if (parts.length !== 3) return false;
+    const [, salt, hexHash] = parts;
+    if (!salt || !hexHash) return false;
+    try {
+      const derived = crypto.scryptSync(plainPassword, salt, 64);
+      const expected = Buffer.from(hexHash, 'hex');
+      if (derived.length !== expected.length) return false;
+      return crypto.timingSafeEqual(derived, expected);
+    } catch {
+      return false;
+    }
+  }
+
+  // Legacy plaintext compatibility with constant-time hash comparison (auto-migrated on login)
+  const digestA = crypto.createHash('sha256').update(plainPassword).digest();
+  const digestB = crypto.createHash('sha256').update(storedHash).digest();
+  return crypto.timingSafeEqual(digestA, digestB);
+}
 
 export interface MySqlConfig {
   host: string;
@@ -47,14 +78,14 @@ export interface PcareVisitRecord {
   createdAt?: string;
 }
 
-// Production VPS configuration - MySQL runs locally on the VPS
+// Production VPS configuration - credentials strictly read from server environment variables
 export const getDefaultMySqlConfig = (): MySqlConfig => {
   const host = process.env.MYSQL_HOST || 'localhost';
   const port = process.env.MYSQL_PORT ? parseInt(process.env.MYSQL_PORT, 10) : 3306;
-  const user = process.env.MYSQL_USER || 'jimbrink';
-  const password = process.env.MYSQL_PASSWORD || 'Sh1nratensey86';
+  const user = process.env.MYSQL_USER || '';
+  const password = process.env.MYSQL_PASSWORD || '';
   const database = process.env.MYSQL_DATABASE || 'klinik_somban_medika_xx26';
-  const ssl = process.env.MYSQL_SSL === 'true'; // false for localhost VPS
+  const ssl = process.env.MYSQL_SSL === 'true';
 
   return {
     host,
@@ -97,7 +128,12 @@ function mapPoliRow(r: any): PoliInfo {
 }
 
 function mapConfigRow(row: any) {
-  const baseUrl = row.base_url || 'https://apijkn-dev.bpjs-kesehatan.go.id/antreanfktp_dev';
+  const env = row.environment === 'tester' ? 'tester' : 'production';
+  const baseUrl =
+    row.base_url ||
+    (env === 'production'
+      ? 'https://apijkn.bpjs-kesehatan.go.id/antreanfktp'
+      : 'https://apijkn-dev.bpjs-kesehatan.go.id/antreanfktp_dev');
 
   return {
     id: row.id,
@@ -106,9 +142,15 @@ function mapConfigRow(row: any) {
     consId: row.cons_id,
     secretKey: row.secret_key,
     userKey: row.user_key,
+    consIdPcare: row.cons_id_pcare || row.cons_id || '',
+    secretKeyPcare: row.secret_key_pcare || row.secret_key || '',
+    userKeyPcare: row.user_key_pcare || '',
+    consIdAntrol: row.cons_id_antrol || row.cons_id || '',
+    secretKeyAntrol: row.secret_key_antrol || row.secret_key || '',
+    userKeyAntrol: row.user_key_antrol || row.user_key || '',
     userPcareDev: row.dev_user,
     passPcareDev: row.dev_pass,
-    environment: row.environment || 'tester',
+    environment: env,
     baseUrl,
     isOnline: row.is_online === 1 || row.is_online === true,
   };
@@ -131,14 +173,16 @@ export function getMySqlPool(customConfig?: Partial<MySqlConfig>): mysql.Pool {
     activePool = mysql.createPool({
       host: currentConfig.host || 'localhost',
       port: currentConfig.port || 3306,
-      user: currentConfig.user || 'jimbrink',
-      password: currentConfig.password || 'Sh1nratensey86',
+      user: currentConfig.user,
+      password: currentConfig.password || '',
       database: currentConfig.database || 'klinik_somban_medika_xx26',
       waitForConnections: true,
       connectionLimit: 10,
       queueLimit: 0,
       connectTimeout: 5000,
-      ssl: currentConfig.ssl ? { rejectUnauthorized: false } : undefined,
+      ssl: currentConfig.ssl
+        ? { rejectUnauthorized: process.env.MYSQL_SSL_REJECT_UNAUTHORIZED !== 'false' }
+        : undefined,
     });
   }
 
@@ -148,13 +192,12 @@ export function getMySqlPool(customConfig?: Partial<MySqlConfig>): mysql.Pool {
 /**
  * Test MySQL connection and retrieve server version directly from MySQL
  */
-export async function testMySqlConnection(config?: Partial<MySqlConfig>) {
-  const targetConfig = config ? { ...currentConfig, ...config } : currentConfig;
+export async function testMySqlConnection() {
   const start = performance.now();
 
   try {
-    const pool = getMySqlPool(config);
-    const [rows]: [any, any] = await pool.query('SELECT VERSION() as version, DATABASE() as db, USER() as user');
+    const pool = getMySqlPool();
+    const [rows]: [any, any] = await pool.query('SELECT VERSION() as version');
     const latency = Math.round(performance.now() - start);
 
     lastConnectionStatus = {
@@ -169,17 +212,14 @@ export async function testMySqlConnection(config?: Partial<MySqlConfig>) {
       success: true,
       connected: true,
       version: rows[0]?.version,
-      database: rows[0]?.db,
-      user: rows[0]?.user,
       latencyMs: latency,
-      host: targetConfig.host,
-      port: targetConfig.port,
     };
   } catch (error: any) {
     const latency = Math.round(performance.now() - start);
+    console.error('[MySQL test connection failed]', error);
     lastConnectionStatus = {
       connected: false,
-      error: `Koneksi ke ${targetConfig.host}:${targetConfig.port} gagal: ${error.message}`,
+      error: 'Koneksi ke layanan server data belum tersedia.',
       testedAt: new Date().toISOString(),
       latencyMs: latency,
     };
@@ -187,10 +227,8 @@ export async function testMySqlConnection(config?: Partial<MySqlConfig>) {
     return {
       success: false,
       connected: false,
-      error: `Koneksi ke ${targetConfig.host}:${targetConfig.port} gagal: ${error.message}. Pastikan layanan server faskes aktif.`,
+      error: 'Koneksi ke layanan server data belum tersedia. Pastikan layanan server faskes aktif.',
       latencyMs: latency,
-      host: targetConfig.host,
-      port: targetConfig.port,
     };
   }
 }
@@ -315,9 +353,15 @@ export async function initMySqlSchema() {
       cons_id VARCHAR(50) NOT NULL,
       secret_key VARCHAR(100) NOT NULL,
       user_key VARCHAR(100) NOT NULL,
+      cons_id_pcare VARCHAR(50) NULL,
+      secret_key_pcare VARCHAR(100) NULL,
+      user_key_pcare VARCHAR(100) NULL,
+      cons_id_antrol VARCHAR(50) NULL,
+      secret_key_antrol VARCHAR(100) NULL,
+      user_key_antrol VARCHAR(100) NULL,
       dev_user VARCHAR(50) NULL,
       dev_pass VARCHAR(50) NULL,
-      environment ENUM('tester', 'production') DEFAULT 'tester',
+      environment ENUM('tester', 'production') DEFAULT 'production',
       base_url VARCHAR(255) NOT NULL,
       is_online TINYINT(1) NOT NULL DEFAULT 0,
       updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
@@ -377,15 +421,6 @@ export async function initMySqlSchema() {
       INDEX idx_pcare_created (created_at)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
-    INSERT INTO users (id, username, password_hash, nama_lengkap, role, nip, kd_faskes, is_active)
-    VALUES
-      ('usr-1', '0195U091-dev', '000000', 'Operator Bridging Antrean BPJS (Mobile JKN)', 'ADMIN_BRIDGING', '198805122010011001', '019U901', 1),
-      ('usr-2', 'admin', '000000', 'Administrator Rekam Medis (RME)', 'ADMIN_RME', '199003202015022002', '019U901', 1),
-      ('usr-3', 'dr.machmujur', '000000', 'Dokter Pemeriksa', 'DOKTER', '197508152002121003', '019U901', 1),
-      ('usr-4', 'loket01', '000000', 'Petugas Pendaftaran Loket 01', 'PETUGAS_LOKET', '199511252019032004', '019U901', 1),
-      ('usr-5', 'farmasi01', '000000', 'Petugas Farmasi & Apotek', 'PETUGAS_FARMASI', '199204102017011005', '019U901', 1)
-    ON DUPLICATE KEY UPDATE nama_lengkap = VALUES(nama_lengkap);
-
     INSERT INTO poliklinik (kode, nama, prefix, dokter_nama, sip, ruang, durasi_rata_rata_menit, kuota_total, kuota_terpakai, badge_color, icon_name)
     VALUES
       ('UMU', 'Poli Umum', 'A', '', '', 'Ruang 01 (Lantai 1)', 10, 60, 0, 'emerald', 'Stethoscope'),
@@ -394,14 +429,6 @@ export async function initMySqlSchema() {
       ('FAR', 'Apotek & Farmasi', 'F', '', '', 'Loket Farmasi Utama', 6, 100, 0, 'amber', 'Pill')
     ON DUPLICATE KEY UPDATE nama = VALUES(nama);
 
-    INSERT INTO faskes_config (id, kd_faskes, nama_faskes, cons_id, secret_key, user_key, dev_user, dev_pass, environment, base_url, is_online)
-    VALUES (
-      'cfg-default', '019U901', 'KLINIK SOMBAN MEDIKA', '11495', '4xHABA0A84',
-      '4a1a84234ffc19f0c77750cebfa2444e', '0195U091-dev', 'Dev1234#', 'tester',
-      'https://apijkn-dev.bpjs-kesehatan.go.id/antreanfktp_dev', 0
-    ) ON DUPLICATE KEY UPDATE base_url = IF(base_url LIKE '%vclaim%', 'https://apijkn-dev.bpjs-kesehatan.go.id/antreanfktp_dev', base_url);
-
-    UPDATE faskes_config SET base_url = 'https://apijkn-dev.bpjs-kesehatan.go.id/antreanfktp_dev' WHERE base_url LIKE '%vclaim%' OR base_url = '' OR base_url IS NULL;
   `;
 
   try {
@@ -411,14 +438,99 @@ export async function initMySqlSchema() {
       await pool.query(sql);
     }
 
-    // Ensure is_online column exists on legacy faskes_config tables
-    const [colRows]: [any, any] = await pool.query(
-      `SELECT COUNT(*) AS cnt FROM INFORMATION_SCHEMA.COLUMNS
-       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'faskes_config' AND COLUMN_NAME = 'is_online'`
+    const defaultHashedPwd = hashPassword('000000');
+    await pool.query(
+      `INSERT INTO users (id, username, password_hash, nama_lengkap, role, nip, kd_faskes, is_active)
+       VALUES
+         ('usr-1', '0195U091-dev', ?, 'Operator Bridging Antrean BPJS (Mobile JKN)', 'ADMIN_BRIDGING', '198805122010011001', '019U901', 1),
+         ('usr-2', 'admin', ?, 'Administrator Rekam Medis (RME)', 'ADMIN_RME', '199003202015022002', '019U901', 1),
+         ('usr-3', 'dr.machmujur', ?, 'Dokter Pemeriksa', 'DOKTER', '197508152002121003', '019U901', 1),
+         ('usr-4', 'loket01', ?, 'Petugas Pendaftaran Loket 01', 'PETUGAS_LOKET', '199511252019032004', '019U901', 1),
+         ('usr-5', 'farmasi01', ?, 'Petugas Farmasi & Apotek', 'PETUGAS_FARMASI', '199204102017011005', '019U901', 1)
+       ON DUPLICATE KEY UPDATE nama_lengkap = VALUES(nama_lengkap)`,
+      [defaultHashedPwd, defaultHashedPwd, defaultHashedPwd, defaultHashedPwd, defaultHashedPwd]
     );
-    if ((colRows[0]?.cnt || 0) === 0) {
+
+    // Ensure is_online, user_key_pcare, and user_key_antrol columns exist on legacy faskes_config tables
+    const [colRows]: [any, any] = await pool.query(
+      `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'faskes_config'`
+    );
+    const existingCols = new Set((colRows || []).map((r: any) => String(r.COLUMN_NAME)));
+    if (!existingCols.has('cons_id_pcare')) {
+      await pool.query('ALTER TABLE faskes_config ADD COLUMN cons_id_pcare VARCHAR(50) NULL AFTER user_key');
+    }
+    if (!existingCols.has('secret_key_pcare')) {
+      await pool.query('ALTER TABLE faskes_config ADD COLUMN secret_key_pcare VARCHAR(100) NULL AFTER cons_id_pcare');
+    }
+    if (!existingCols.has('user_key_pcare')) {
+      await pool.query('ALTER TABLE faskes_config ADD COLUMN user_key_pcare VARCHAR(100) NULL AFTER secret_key_pcare');
+    }
+    if (!existingCols.has('cons_id_antrol')) {
+      await pool.query('ALTER TABLE faskes_config ADD COLUMN cons_id_antrol VARCHAR(50) NULL AFTER user_key_pcare');
+    }
+    if (!existingCols.has('secret_key_antrol')) {
+      await pool.query('ALTER TABLE faskes_config ADD COLUMN secret_key_antrol VARCHAR(100) NULL AFTER cons_id_antrol');
+    }
+    if (!existingCols.has('user_key_antrol')) {
+      await pool.query('ALTER TABLE faskes_config ADD COLUMN user_key_antrol VARCHAR(100) NULL AFTER secret_key_antrol');
+    }
+    if (!existingCols.has('is_online')) {
       await pool.query('ALTER TABLE faskes_config ADD COLUMN is_online TINYINT(1) NOT NULL DEFAULT 0 AFTER base_url');
     }
+
+    const storeSeed = readServerBpjsCredentialsStore();
+    const defaultEnv = storeSeed.environment === 'tester' ? 'tester' : 'production';
+    const envSeed = getEnvBpjsDefaults(defaultEnv);
+    const seedConsIdPcare = envSeed.consIdPcare || '';
+    const seedSecretPcare = envSeed.secretKeyPcare || '';
+    const seedUserPcare = envSeed.userKeyPcare || '';
+    const seedConsIdAntrol = envSeed.consIdAntrol || '';
+    const seedSecretAntrol = envSeed.secretKeyAntrol || '';
+    const seedUserAntrol = envSeed.userKeyAntrol || '';
+    const seedDevUser = envSeed.userPcare || '';
+    const seedDevPass = envSeed.passPcare || '';
+    const seedBaseUrl =
+      defaultEnv === 'production'
+        ? 'https://apijkn.bpjs-kesehatan.go.id/antreanfktp'
+        : 'https://apijkn-dev.bpjs-kesehatan.go.id/antreanfktp_dev';
+
+    await pool.query(
+      `INSERT INTO faskes_config (
+         id, kd_faskes, nama_faskes,
+         cons_id, secret_key, user_key,
+         cons_id_pcare, secret_key_pcare, user_key_pcare,
+         cons_id_antrol, secret_key_antrol, user_key_antrol,
+         dev_user, dev_pass, environment, base_url, is_online
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE
+         base_url = IF(base_url LIKE '%vclaim%' OR base_url = '' OR base_url IS NULL, VALUES(base_url), base_url),
+         cons_id_pcare = COALESCE(NULLIF(cons_id_pcare, ''), VALUES(cons_id_pcare)),
+         secret_key_pcare = COALESCE(NULLIF(secret_key_pcare, ''), VALUES(secret_key_pcare)),
+         user_key_pcare = COALESCE(NULLIF(user_key_pcare, ''), VALUES(user_key_pcare)),
+         cons_id_antrol = COALESCE(NULLIF(cons_id_antrol, ''), VALUES(cons_id_antrol)),
+         secret_key_antrol = COALESCE(NULLIF(secret_key_antrol, ''), VALUES(secret_key_antrol)),
+         user_key_antrol = COALESCE(NULLIF(user_key_antrol, ''), VALUES(user_key_antrol))`,
+      [
+        'cfg-default',
+        '019U901',
+        'KLINIK SOMBAN MEDIKA',
+        seedConsIdAntrol || seedConsIdPcare,
+        seedSecretAntrol || seedSecretPcare,
+        seedUserAntrol,
+        seedConsIdPcare,
+        seedSecretPcare,
+        seedUserPcare,
+        seedConsIdAntrol,
+        seedSecretAntrol,
+        seedUserAntrol,
+        seedDevUser,
+        seedDevPass,
+        defaultEnv,
+        seedBaseUrl,
+        0,
+      ]
+    );
 
     // Sync rs_rujukan master list across all 38 provinces (including newly added Sidoarjo & sekitarnya hospitals)
     const [rsCount]: [any, any] = await pool.query('SELECT COUNT(*) AS cnt FROM rs_rujukan');
@@ -697,14 +809,43 @@ export const mySqlDb = {
     const pool = getMySqlPool();
     const fields: string[] = [];
     const vals: any[] = [];
-    if (config.consId) { fields.push('cons_id = ?'); vals.push(config.consId); }
-    if (config.secretKey) { fields.push('secret_key = ?'); vals.push(config.secretKey); }
-    if (config.userKey) { fields.push('user_key = ?'); vals.push(config.userKey); }
-    if (config.kdFaskes) { fields.push('kd_faskes = ?'); vals.push(config.kdFaskes); }
-    if (config.namaFaskes) { fields.push('nama_faskes = ?'); vals.push(config.namaFaskes); }
+    const isUnmasked = (v?: string) => Boolean(v && v.trim() && !v.includes('••••'));
+
+    if (isUnmasked(config.consIdAntrol) || isUnmasked(config.consId)) {
+      const antrolCons = (isUnmasked(config.consIdAntrol) ? config.consIdAntrol! : config.consId!).trim();
+      fields.push('cons_id = ?'); vals.push(antrolCons);
+      fields.push('cons_id_antrol = ?'); vals.push(antrolCons);
+    }
+    if (isUnmasked(config.consIdPcare)) {
+      fields.push('cons_id_pcare = ?');
+      vals.push(config.consIdPcare!.trim());
+    }
+    if (isUnmasked(config.secretKeyAntrol) || isUnmasked(config.secretKey)) {
+      const antrolSecret = (isUnmasked(config.secretKeyAntrol) ? config.secretKeyAntrol! : config.secretKey!).trim();
+      fields.push('secret_key = ?'); vals.push(antrolSecret);
+      fields.push('secret_key_antrol = ?'); vals.push(antrolSecret);
+    }
+    if (isUnmasked(config.secretKeyPcare)) {
+      fields.push('secret_key_pcare = ?');
+      vals.push(config.secretKeyPcare!.trim());
+    }
+    if (isUnmasked(config.userKeyAntrol) || isUnmasked(config.userKey)) {
+      const antrolVal = (isUnmasked(config.userKeyAntrol) ? config.userKeyAntrol! : config.userKey!).trim();
+      fields.push('user_key = ?'); vals.push(antrolVal);
+      fields.push('user_key_antrol = ?'); vals.push(antrolVal);
+    }
+    if (isUnmasked(config.userKeyPcare)) {
+      fields.push('user_key_pcare = ?');
+      vals.push(config.userKeyPcare!.trim());
+    }
+    if (config.kdFaskes) { fields.push('kd_faskes = ?'); vals.push(config.kdFaskes.trim()); }
+    if (config.namaFaskes) { fields.push('nama_faskes = ?'); vals.push(config.namaFaskes.trim()); }
     if (config.environment) { fields.push('environment = ?'); vals.push(config.environment); }
-    if (config.userPcareDev) { fields.push('dev_user = ?'); vals.push(config.userPcareDev); }
-    if (config.passPcareDev) { fields.push('dev_pass = ?'); vals.push(config.passPcareDev); }
+    if (config.userPcareDev !== undefined && !config.userPcareDev.includes('••••')) {
+      fields.push('dev_user = ?');
+      vals.push(config.userPcareDev.trim());
+    }
+    if (isUnmasked(config.passPcareDev)) { fields.push('dev_pass = ?'); vals.push(config.passPcareDev!.trim()); }
     if (config.baseUrl) {
       fields.push('base_url = ?');
       vals.push(config.baseUrl.trim());
@@ -745,7 +886,13 @@ export const mySqlDb = {
           };
         }
 
-        if (user.password_hash === password || (password === '000000' && user.password_hash === '000000')) {
+        const isPasswordValid = verifyPassword(password, user.password_hash);
+        if (isPasswordValid) {
+          if (user.password_hash && !String(user.password_hash).startsWith('scrypt$')) {
+            await pool
+              .query('UPDATE users SET password_hash = ? WHERE id = ?', [hashPassword(password), user.id])
+              .catch(() => {});
+          }
           await pool.query('UPDATE users SET last_login = NOW() WHERE id = ?', [user.id]).catch(() => {});
 
           await this.addSecurityLog({
@@ -757,6 +904,7 @@ export const mySqlDb = {
             details: `Otentikasi petugas berhasil diverifikasi untuk user: ${username}`,
           });
 
+          const mustChange = verifyPassword('000000', user.password_hash) || password === '000000';
           const safeUser = {
             id: user.id,
             username: user.username,
@@ -767,7 +915,7 @@ export const mySqlDb = {
             kdFaskes: user.kd_faskes || '019U901',
             isActive: Boolean(user.is_active),
             lastLogin: user.last_login || new Date().toISOString(),
-            mustChangePassword: Boolean(user.password_hash === '000000' || password === '000000'),
+            mustChangePassword: mustChange,
           };
 
           return {
@@ -797,7 +945,7 @@ export const mySqlDb = {
       lastConnectionStatus.error = err?.message;
       return {
         success: false,
-        message: `Koneksi server gagal: ${err?.message || 'Server tidak dapat dihubungi'}`,
+        message: 'Layanan otentikasi faskes sedang tidak dapat dijangkau.',
         source: 'MYSQL',
       };
     }
@@ -814,6 +962,9 @@ export const mySqlDb = {
     if (newPassword.trim() === '000000') {
       return { success: false, message: 'Password baru tidak boleh menggunakan password default (000000)' };
     }
+    if (!oldPassword) {
+      return { success: false, message: 'Password lama wajib diisi untuk verifikasi' };
+    }
 
     const pool = getMySqlPool();
     const [rows]: [any, any] = await pool.query(
@@ -826,13 +977,14 @@ export const mySqlDb = {
     }
 
     const u = rows[0];
-    if (u.password_hash !== oldPassword && oldPassword !== '000000') {
+    if (!verifyPassword(oldPassword, u.password_hash)) {
       return { success: false, message: 'Password lama tidak sesuai' };
     }
 
+    const hashedNewPassword = hashPassword(newPassword.trim());
     const [res]: [any, any] = await pool.query(
       'UPDATE users SET password_hash = ? WHERE username = ?',
-      [newPassword.trim(), username.trim()]
+      [hashedNewPassword, username.trim()]
     );
 
     if (res.affectedRows > 0) {
@@ -872,13 +1024,16 @@ export const mySqlDb = {
   async resetPassword(username: string, resetBy: string = 'Administrator RME', targetPassword?: string): Promise<{
     success: boolean;
     message: string;
-    newPassword?: string;
   }> {
-    const newPassword = targetPassword || '000000';
+    const newPassword = (targetPassword || '000000').trim();
+    if (newPassword.length < 6) {
+      return { success: false, message: 'Password reset minimal 6 karakter' };
+    }
+    const hashedPassword = hashPassword(newPassword);
     const pool = getMySqlPool();
     const [res]: [any, any] = await pool.query(
       'UPDATE users SET password_hash = ? WHERE username = ?',
-      [newPassword, username.trim()]
+      [hashedPassword, username.trim()]
     );
 
     if (res.affectedRows > 0) {
@@ -890,17 +1045,44 @@ export const mySqlDb = {
         actor: resetBy,
         action: 'KEY_ROTATE',
         status: 'SUCCESS',
-        details: `Reset password akun '${username}' ke '${newPassword}'`,
+        details: `Reset password akun '${username}' dilakukan oleh administrator`,
       });
 
       return {
         success: true,
         message: `Password akun '${username}' berhasil di-reset`,
-        newPassword,
       };
     }
 
     return { success: false, message: 'User tidak ditemukan' };
+  },
+
+  async getUserByUsernameSafe(username: string) {
+    try {
+      const pool = getMySqlPool();
+      const [rows]: [any, any] = await pool.query(
+        'SELECT id, username, password_hash, nama_lengkap, role, nip, kd_faskes, is_active FROM users WHERE username = ? LIMIT 1',
+        [username.trim()]
+      );
+      if (rows && rows.length > 0) {
+        lastConnectionStatus.connected = true;
+        const u = rows[0];
+        return {
+          id: String(u.id),
+          username: String(u.username),
+          namaLengkap: String(u.nama_lengkap || u.username),
+          role: String(u.role),
+          nip: String(u.nip || ''),
+          kdFaskes: String(u.kd_faskes || '019U901'),
+          isActive: Boolean(u.is_active ?? true),
+          mustChangePassword: verifyPassword('000000', u.password_hash),
+        };
+      }
+    } catch (err: any) {
+      lastConnectionStatus.connected = false;
+      lastConnectionStatus.error = err?.message;
+    }
+    return null;
   },
 
   async getUsers() {
@@ -1481,29 +1663,37 @@ export const mySqlDb = {
   },
 
   async exportTableSql(tableName: string): Promise<string> {
+    const ALLOWED_EXPORT_TABLES = new Set([
+      'queues',
+      'patients',
+      'poliklinik',
+      'security_logs',
+      'bridging_logs',
+      'pcare_visits',
+      'rs_rujukan',
+    ]);
+    if (!ALLOWED_EXPORT_TABLES.has(tableName)) {
+      throw new Error('Nama tabel tidak diizinkan untuk ekspor.');
+    }
+
     try {
       const pool = getMySqlPool();
-      const [rows]: [any, any] = await pool.query(`SELECT * FROM \`${tableName}\``);
+      const [rows]: [any, any] = await pool.query(`SELECT * FROM ${mysql.escapeId(tableName)}`);
       const timestamp = new Date().toISOString();
-      let sql = `-- ========================================================\n-- DUMP TABEL: \`${tableName}\` (LIVE MYSQL)\n-- Dibuat pada: ${timestamp}\n-- ========================================================\n\n`;
+      let sql = `-- ========================================================\n-- DUMP TABEL: \`${tableName}\`\n-- Dibuat pada: ${timestamp}\n-- ========================================================\n\n`;
 
       if (rows && rows.length > 0) {
-        sql += `LOCK TABLES \`${tableName}\` WRITE;\n`;
-        for (const row of rows) {
-          const keys = Object.keys(row).map((k) => `\`${k}\``).join(', ');
-          const values = Object.values(row).map((v) => {
-            if (v === null || v === undefined) return 'NULL';
-            if (typeof v === 'number') return v;
-            if (v instanceof Date) return `'${v.toISOString().slice(0, 19).replace('T', ' ')}'`;
-            return `'${String(v).replace(/'/g, "\\'")}'`;
-          }).join(', ');
-          sql += `INSERT INTO \`${tableName}\` (${keys}) VALUES (${values});\n`;
+        sql += `LOCK TABLES ${mysql.escapeId(tableName)} WRITE;\n`;
+        for (const row of rows as Array<Record<string, any>>) {
+          const keys = Object.keys(row).map((k) => mysql.escapeId(k)).join(', ');
+          const values = Object.values(row).map((v) => mysql.escape(v as any)).join(', ');
+          sql += `INSERT INTO ${mysql.escapeId(tableName)} (${keys}) VALUES (${values});\n`;
         }
         sql += `UNLOCK TABLES;\n`;
       }
       return sql;
-    } catch (err: any) {
-      return `-- Dump tabel ${tableName} dari MySQL: ${err?.message}\n`;
+    } catch {
+      throw new Error('Gagal mengekspor data tabel.');
     }
   },
 };
