@@ -418,6 +418,34 @@ export const SecurityDatabaseView: React.FC = () => {
     addSecurityLog('EXPORT', `Export cadangan basis data terenkripsi (${patients.length} rekam medis).`);
   };
 
+  const [isDownloadingZip, setIsDownloadingZip] = useState<boolean>(false);
+
+  const handleDownloadCompleteDatabaseZip = async () => {
+    setIsDownloadingZip(true);
+    try {
+      const res = await fetch('/api/db/export-zip', {
+        method: 'POST',
+      });
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => ({}));
+        throw new Error(errJson.message || 'Gagal menyiapkan paket database ZIP');
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `database_lengkap_${(bpjsConfig.kdFaskes || '019U901').toLowerCase()}_${new Date().toISOString().slice(0, 10)}.zip`;
+      a.click();
+      URL.revokeObjectURL(url);
+      addSecurityLog('EXPORT', 'Mengunduh paket lengkap database MySQL (.zip).');
+      showSwalSuccess('Paket database lengkap (.zip) berhasil diunduh.', 'Unduh Database Berhasil');
+    } catch (err: any) {
+      showSwalError(err?.message || 'Gagal mengunduh database ZIP', 'Unduh Gagal');
+    } finally {
+      setIsDownloadingZip(false);
+    }
+  };
+
   // Keamanan dan DB hanya bisa dilihat oleh Administrator RME
   const isRmeAdmin = Boolean(user && user.role === 'ADMIN_RME');
 
@@ -1293,7 +1321,15 @@ export const SecurityDatabaseView: React.FC = () => {
                 </p>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  onClick={handleDownloadCompleteDatabaseZip}
+                  disabled={isDownloadingZip}
+                  className="px-3.5 py-2 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white rounded-xl text-xs font-bold shadow-xs transition-colors flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Download className={`w-3.5 h-3.5 ${isDownloadingZip ? 'animate-bounce' : ''}`} />
+                  <span>{isDownloadingZip ? 'Menyiapkan .zip...' : 'Download Database Lengkap (.zip)'}</span>
+                </button>
                 <button
                   onClick={handleExportEncryptedJson}
                   className="px-3.5 py-2 bg-emerald-700 hover:bg-emerald-600 text-white rounded-xl text-xs font-bold shadow-xs transition-colors flex items-center gap-1.5 cursor-pointer"

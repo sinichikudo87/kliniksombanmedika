@@ -19,7 +19,7 @@ CREATE TABLE IF NOT EXISTS `users` (
   `username` VARCHAR(50) NOT NULL UNIQUE,
   `password_hash` VARCHAR(255) NOT NULL,
   `nama_lengkap` VARCHAR(150) NOT NULL,
-  `role` ENUM('ADMIN_BRIDGING', 'ADMIN_RME', 'DOKTER', 'PETUGAS_LOKET', 'PETUGAS_FARMASI') NOT NULL DEFAULT 'PETUGAS_LOKET',
+  `role` ENUM('ADMIN', 'ADMIN_BRIDGING', 'ADMIN_RME', 'DOKTER', 'PETUGAS_LOKET', 'PETUGAS_PENDAFTARAN', 'PETUGAS_FARMASI') NOT NULL DEFAULT 'PETUGAS_LOKET',
   `nip` VARCHAR(30) DEFAULT NULL,
   `kd_faskes` VARCHAR(20) NOT NULL DEFAULT '019U901',
   `is_active` TINYINT(1) NOT NULL DEFAULT 1,
@@ -92,7 +92,7 @@ CREATE TABLE IF NOT EXISTS `patients` (
   `jenis_peserta` VARCHAR(100) DEFAULT 'PBI APBN',
   `faskes_tingkat_1` VARCHAR(150) DEFAULT '019U901 - TPMD DR MACHMUJUR',
   `kelas_rawat` VARCHAR(50) DEFAULT 'Kelas 3',
-  `encrypted_data` TEXT DEFAULT NULL COMMENT 'Payload PII Terenkripsi AES-256-GCM',
+  `encrypted_data` LONGTEXT DEFAULT NULL COMMENT 'Payload PII Terenkripsi AES-256-GCM',
   `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   `updated_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   INDEX `idx_nik` (`nik`),
@@ -147,10 +147,13 @@ CREATE TABLE IF NOT EXISTS `security_logs` (
   `timestamp` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   `actor` VARCHAR(100) NOT NULL,
   `action` VARCHAR(50) NOT NULL,
+  `target_patient_id` VARCHAR(50) DEFAULT NULL,
   `status` ENUM('SUCCESS', 'DENIED', 'ERROR') DEFAULT 'SUCCESS',
+  `ip_address` VARCHAR(50) DEFAULT NULL,
   `details` TEXT NOT NULL,
   INDEX `idx_log_timestamp` (`timestamp`),
-  INDEX `idx_log_action` (`action`)
+  INDEX `idx_log_action` (`action`),
+  INDEX `idx_log_target_patient` (`target_patient_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ------------------------------------------------------------------------------

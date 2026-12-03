@@ -47,8 +47,9 @@ export async function POST(req: NextRequest) {
           success: false,
           message: authResult.message,
           source: authResult.source,
+          ...(authResult.errorCode ? { errorCode: authResult.errorCode } : {}),
         },
-        { status: 401 }
+        { status: authResult.statusCode || 401 }
       );
     }
 

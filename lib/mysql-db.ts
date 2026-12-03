@@ -29,6 +29,14 @@ export function verifyPassword(plainPassword: string, storedHash?: string | null
     }
   }
 
+  // Support legacy SHA-256 hex hashes (e.g. stored procedures) and plaintext with constant-time comparison
+  if (/^[a-f0-9]{64}$/i.test(storedHash)) {
+    const shaHex = crypto.createHash('sha256').update(plainPassword).digest('hex');
+    const bufA = Buffer.from(shaHex.toLowerCase(), 'utf8');
+    const bufB = Buffer.from(storedHash.toLowerCase(), 'utf8');
+    return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+  }
+
   // Legacy plaintext compatibility with constant-time hash comparison (auto-migrated on login)
   const digestA = crypto.createHash('sha256').update(plainPassword).digest();
   const digestB = crypto.createHash('sha256').update(storedHash).digest();
@@ -80,16 +88,28 @@ export interface PcareVisitRecord {
 
 // Production VPS configuration - credentials strictly read from server environment variables
 export const getDefaultMySqlConfig = (): MySqlConfig => {
-  const host = process.env.MYSQL_HOST || 'localhost';
-  const port = process.env.MYSQL_PORT ? parseInt(process.env.MYSQL_PORT, 10) : 3306;
-  const user = process.env.MYSQL_USER || '';
-  const password = process.env.MYSQL_PASSWORD || '';
-  const database = process.env.MYSQL_DATABASE || 'klinik_somban_medika_xx26';
+  let parsedUrl: URL | null = null;
+  const rawDatabaseUrl = (process.env.DATABASE_URL || '').trim();
+  if (rawDatabaseUrl) {
+    try {
+      parsedUrl = new URL(rawDatabaseUrl);
+    } catch {
+      parsedUrl = null;
+    }
+  }
+
+  const host = (process.env.MYSQL_HOST || parsedUrl?.hostname || 'localhost').trim();
+  const portRaw = process.env.MYSQL_PORT || parsedUrl?.port || '';
+  const port = portRaw ? parseInt(portRaw, 10) : 3306;
+  const user = (process.env.MYSQL_USER || (parsedUrl ? decodeURIComponent(parsedUrl.username || '') : '')).trim();
+  const password = process.env.MYSQL_PASSWORD ?? (parsedUrl ? decodeURIComponent(parsedUrl.password || '') : '');
+  const dbFromUrl = parsedUrl?.pathname ? parsedUrl.pathname.replace(/^\/+/, '') : '';
+  const database = (process.env.MYSQL_DATABASE || dbFromUrl || 'klinik_somban_medika_xx26').trim();
   const ssl = process.env.MYSQL_SSL === 'true';
 
   return {
     host,
-    port,
+    port: Number.isFinite(port) && port > 0 ? port : 3306,
     user,
     password,
     database,
@@ -98,7 +118,9 @@ export const getDefaultMySqlConfig = (): MySqlConfig => {
 };
 
 let activePool: mysql.Pool | null = null;
+let hasCustomPoolConfig = false;
 let masterHospitalsSyncedInProcess = false;
+let securityLogsSchemaVerifiedInProcess = false;
 let currentConfig: MySqlConfig = getDefaultMySqlConfig();
 let lastConnectionStatus: {
   connected: boolean;
@@ -161,15 +183,20 @@ function mapConfigRow(row: any) {
  */
 export function getMySqlPool(customConfig?: Partial<MySqlConfig>): mysql.Pool {
   if (customConfig) {
+    hasCustomPoolConfig = true;
     currentConfig = { ...currentConfig, ...customConfig };
     if (activePool) {
       activePool.end().catch(() => {});
       activePool = null;
     }
     masterHospitalsSyncedInProcess = false;
+    securityLogsSchemaVerifiedInProcess = false;
   }
 
   if (!activePool) {
+    if (!hasCustomPoolConfig) {
+      currentConfig = getDefaultMySqlConfig();
+    }
     activePool = mysql.createPool({
       host: currentConfig.host || 'localhost',
       port: currentConfig.port || 3306,
@@ -196,8 +223,18 @@ export async function testMySqlConnection() {
   const start = performance.now();
 
   try {
-    const pool = getMySqlPool();
-    const [rows]: [any, any] = await pool.query('SELECT VERSION() as version');
+    let pool = getMySqlPool();
+    let rows: any;
+    try {
+      [rows] = await pool.query('SELECT VERSION() as version');
+    } catch (firstErr: any) {
+      if (firstErr?.code === 'ECONNREFUSED' && (currentConfig.host || '').toLowerCase() === 'localhost') {
+        pool = getMySqlPool({ host: '127.0.0.1' });
+        [rows] = await pool.query('SELECT VERSION() as version');
+      } else {
+        throw firstErr;
+      }
+    }
     const latency = Math.round(performance.now() - start);
 
     lastConnectionStatus = {
@@ -261,36 +298,40 @@ export async function initMySqlSchema() {
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
     CREATE TABLE IF NOT EXISTS poliklinik (
-      kode VARCHAR(10) PRIMARY KEY,
+      kode VARCHAR(20) PRIMARY KEY,
       nama VARCHAR(100) NOT NULL,
       prefix VARCHAR(5) NOT NULL,
-      dokter_nama VARCHAR(100) NOT NULL DEFAULT '',
-      sip VARCHAR(50) NULL,
-      ruang VARCHAR(50) NOT NULL,
+      dokter_nama VARCHAR(150) NOT NULL DEFAULT '',
+      sip VARCHAR(100) NULL,
+      ruang VARCHAR(100) NOT NULL,
       durasi_rata_rata_menit INT DEFAULT 10,
       kuota_total INT DEFAULT 50,
       kuota_terpakai INT DEFAULT 0,
-      badge_color VARCHAR(30) DEFAULT 'emerald',
-      icon_name VARCHAR(50) DEFAULT 'Stethoscope'
+      badge_color VARCHAR(50) DEFAULT 'emerald',
+      icon_name VARCHAR(50) DEFAULT 'Stethoscope',
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
     CREATE TABLE IF NOT EXISTS patients (
       id VARCHAR(50) PRIMARY KEY,
-      nik VARCHAR(16) UNIQUE NOT NULL,
-      no_bpjs VARCHAR(13) NULL,
+      nik VARCHAR(16) NOT NULL,
+      no_bpjs VARCHAR(20) NULL,
       nama VARCHAR(150) NOT NULL,
       tgl_lahir DATE NULL,
-      jenis_kelamin ENUM('L', 'P') NOT NULL,
-      no_hp VARCHAR(20) NULL,
+      jenis_kelamin ENUM('L', 'P') DEFAULT 'L',
+      no_hp VARCHAR(25) NULL,
       alamat TEXT NULL,
-      status_bpjs ENUM('AKTIF', 'NON_AKTIF', 'PENANGGUHAN') DEFAULT 'AKTIF',
+      status_bpjs VARCHAR(50) DEFAULT 'AKTIF',
       jenis_peserta VARCHAR(100) NULL,
       faskes_tingkat_1 VARCHAR(150) NULL,
       kelas_rawat VARCHAR(50) NULL,
       encrypted_data LONGTEXT NULL,
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
       INDEX idx_nik (nik),
-      INDEX idx_bpjs (no_bpjs)
+      INDEX idx_no_bpjs (no_bpjs),
+      INDEX idx_nama (nama)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
     CREATE TABLE IF NOT EXISTS queues (
@@ -299,13 +340,13 @@ export async function initMySqlSchema() {
       prefix VARCHAR(5) NOT NULL,
       nomor_urut INT NOT NULL,
       tipe_pasien ENUM('BPJS', 'UMUM') NOT NULL,
-      poli_kode VARCHAR(10) NOT NULL,
+      poli_kode VARCHAR(20) NOT NULL,
       poli_nama VARCHAR(100) NOT NULL,
-      dokter_nama VARCHAR(100) NULL,
+      dokter_nama VARCHAR(150) NULL,
       ruang_nama VARCHAR(50) NULL,
       patient_id VARCHAR(50) NULL,
       nik VARCHAR(16) NOT NULL,
-      no_bpjs VARCHAR(13) NULL,
+      no_bpjs VARCHAR(20) NULL,
       nama_pasien VARCHAR(150) NOT NULL,
       status ENUM('MENUNGGU', 'DIPANGGIL', 'DILAYANI', 'SELESAI', 'DILEWATI', 'BATAL') DEFAULT 'MENUNGGU',
       waktu_daftar TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -313,25 +354,30 @@ export async function initMySqlSchema() {
       waktu_mulai_layanan TIMESTAMP NULL,
       waktu_selesai TIMESTAMP NULL,
       estimasi_waktu_tunggu_menit INT DEFAULT 10,
-      estimasi_jam_panggil VARCHAR(20) NULL,
+      estimasi_jam_panggil VARCHAR(50) NULL,
       bpjs_task_id INT DEFAULT 1,
       kode_booking VARCHAR(50) NULL,
       keluhan TEXT NULL,
       is_synced_bpjs BOOLEAN DEFAULT FALSE,
       panggilan_ke INT DEFAULT 0,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
       INDEX idx_poli_status (poli_kode, status),
-      INDEX idx_waktu_daftar (waktu_daftar)
+      INDEX idx_waktu_daftar (waktu_daftar),
+      INDEX idx_kode_booking (kode_booking)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
     CREATE TABLE IF NOT EXISTS security_logs (
       id VARCHAR(50) PRIMARY KEY,
       timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
       actor VARCHAR(100) NOT NULL,
-      action ENUM('ENCRYPT', 'DECRYPT', 'EXPORT', 'KEY_ROTATE', 'ACCESS_RECORD', 'LOGIN', 'LOGOUT') NOT NULL,
+      action VARCHAR(50) NOT NULL,
       target_patient_id VARCHAR(50) NULL,
-      status ENUM('SUCCESS', 'DENIED') NOT NULL,
+      status ENUM('SUCCESS', 'DENIED', 'ERROR') NOT NULL DEFAULT 'SUCCESS',
       ip_address VARCHAR(50) NULL,
-      details TEXT NOT NULL
+      details TEXT NOT NULL,
+      INDEX idx_log_timestamp (timestamp),
+      INDEX idx_log_action (action),
+      INDEX idx_log_target_patient (target_patient_id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
     CREATE TABLE IF NOT EXISTS bridging_logs (
@@ -479,6 +525,9 @@ export async function initMySqlSchema() {
       await pool.query('ALTER TABLE faskes_config ADD COLUMN is_online TINYINT(1) NOT NULL DEFAULT 0 AFTER base_url');
     }
 
+    // Ensure target_patient_id & ip_address exist on legacy security_logs tables
+    await ensureSecurityLogsSchema(pool, true);
+
     const storeSeed = readServerBpjsCredentialsStore();
     const defaultEnv = storeSeed.environment === 'tester' ? 'tester' : 'production';
     const envSeed = getEnvBpjsDefaults(defaultEnv);
@@ -568,6 +617,44 @@ async function seedReferralHospitalsToPool(pool: mysql.Pool) {
   masterHospitalsSyncedInProcess = true;
 }
 
+async function ensureSecurityLogsSchema(pool: mysql.Pool, force = false) {
+  if (securityLogsSchemaVerifiedInProcess && !force) return;
+  try {
+    const [secColRows]: [any, any] = await pool.query(
+      `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'security_logs'`
+    );
+    const secCols = new Set((secColRows || []).map((r: any) => String(r.COLUMN_NAME).toLowerCase()));
+    if (secCols.size === 0) {
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS security_logs (
+          id VARCHAR(50) PRIMARY KEY,
+          timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          actor VARCHAR(100) NOT NULL,
+          action VARCHAR(50) NOT NULL,
+          target_patient_id VARCHAR(50) NULL,
+          status ENUM('SUCCESS', 'DENIED', 'ERROR') NOT NULL DEFAULT 'SUCCESS',
+          ip_address VARCHAR(50) NULL,
+          details TEXT NOT NULL,
+          INDEX idx_log_timestamp (timestamp),
+          INDEX idx_log_action (action),
+          INDEX idx_log_target_patient (target_patient_id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+      `);
+    } else {
+      if (!secCols.has('target_patient_id')) {
+        await pool.query('ALTER TABLE security_logs ADD COLUMN target_patient_id VARCHAR(50) NULL AFTER action');
+      }
+      if (!secCols.has('ip_address')) {
+        await pool.query('ALTER TABLE security_logs ADD COLUMN ip_address VARCHAR(50) NULL AFTER status');
+      }
+    }
+    securityLogsSchemaVerifiedInProcess = true;
+  } catch {
+    // Allow retry on next call if transient DB issue occurs
+  }
+}
+
 /**
  * Complete MySQL database service (Direct MySQL only - No Local Storage / No In-Memory Fallback)
  */
@@ -595,8 +682,18 @@ export const mySqlDb = {
     poliList: PoliInfo[];
   }> {
     try {
-      const pool = getMySqlPool();
-      const [patients]: [any, any] = await pool.query('SELECT * FROM patients ORDER BY created_at DESC');
+      let pool = getMySqlPool();
+      let patients: any;
+      try {
+        [patients] = await pool.query('SELECT * FROM patients ORDER BY created_at DESC');
+      } catch (firstErr: any) {
+        if (firstErr?.code === 'ECONNREFUSED' && (currentConfig.host || '').toLowerCase() === 'localhost') {
+          pool = getMySqlPool({ host: '127.0.0.1' });
+          [patients] = await pool.query('SELECT * FROM patients ORDER BY created_at DESC');
+        } else {
+          throw firstErr;
+        }
+      }
       const [queues]: [any, any] = await pool.query('SELECT * FROM queues ORDER BY waktu_daftar ASC');
       const [configRows]: [any, any] = await pool.query('SELECT * FROM faskes_config LIMIT 1');
       const [secLogs]: [any, any] = await pool.query('SELECT * FROM security_logs ORDER BY timestamp DESC LIMIT 50');
@@ -761,8 +858,8 @@ export const mySqlDb = {
   },
 
   async addSecurityLog(log: AuditSecurityLog) {
-    try {
-      const pool = getMySqlPool();
+    const pool = getMySqlPool();
+    const insertWithFullColumns = async () => {
       await pool.query(
         'INSERT INTO security_logs (id, timestamp, actor, action, target_patient_id, status, ip_address, details) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
         [
@@ -776,9 +873,36 @@ export const mySqlDb = {
           log.details,
         ]
       );
+    };
+
+    try {
+      await ensureSecurityLogsSchema(pool);
+      await insertWithFullColumns();
       lastConnectionStatus.connected = true;
-    } catch {
-      // Ignored
+    } catch (err: any) {
+      if (err?.errno === 1054 || err?.code === 'ER_BAD_FIELD_ERROR') {
+        try {
+          await ensureSecurityLogsSchema(pool, true);
+          await insertWithFullColumns();
+          lastConnectionStatus.connected = true;
+          return;
+        } catch {
+          // Final fallback for restricted DB accounts without ALTER privilege
+          await pool
+            .query(
+              'INSERT INTO security_logs (id, timestamp, actor, action, status, details) VALUES (?, ?, ?, ?, ?, ?)',
+              [
+                log.id,
+                log.timestamp ? new Date(log.timestamp) : new Date(),
+                log.actor,
+                log.action,
+                log.status,
+                log.details,
+              ]
+            )
+            .catch(() => {});
+        }
+      }
     }
   },
 
@@ -867,13 +991,35 @@ export const mySqlDb = {
     message: string;
     user?: any;
     source: string;
+    statusCode?: number;
+    errorCode?: string;
   }> {
-    try {
-      const pool = getMySqlPool();
+    const queryUser = async (pool: mysql.Pool) => {
       const [rows]: [any, any] = await pool.query(
         'SELECT id, username, password_hash, nama_lengkap, role, nip, kd_faskes, is_active FROM users WHERE username = ? LIMIT 1',
         [username.trim()]
       );
+      return rows;
+    };
+
+    try {
+      let pool = getMySqlPool();
+      let rows: any[];
+
+      try {
+        rows = await queryUser(pool);
+      } catch (firstErr: any) {
+        if (firstErr?.code === 'ECONNREFUSED' && (currentConfig.host || '').toLowerCase() === 'localhost') {
+          pool = getMySqlPool({ host: '127.0.0.1' });
+          rows = await queryUser(pool);
+        } else if (firstErr?.code === 'ER_NO_SUCH_TABLE' || firstErr?.errno === 1146) {
+          const initRes = await initMySqlSchema();
+          if (!initRes.success) throw firstErr;
+          rows = await queryUser(pool);
+        } else {
+          throw firstErr;
+        }
+      }
 
       if (rows && rows.length > 0) {
         lastConnectionStatus.connected = true;
@@ -883,6 +1029,7 @@ export const mySqlDb = {
             success: false,
             message: 'Akun petugas berstatus non-aktif',
             source: 'MYSQL',
+            statusCode: 403,
           };
         }
 
@@ -925,12 +1072,14 @@ export const mySqlDb = {
               : 'Otentikasi berhasil',
             user: safeUser,
             source: 'MYSQL',
+            statusCode: 200,
           };
         } else {
           return {
             success: false,
             message: 'Password yang dimasukkan tidak sesuai',
             source: 'MYSQL',
+            statusCode: 401,
           };
         }
       }
@@ -939,14 +1088,40 @@ export const mySqlDb = {
         success: false,
         message: 'Username petugas tidak ditemukan',
         source: 'MYSQL',
+        statusCode: 401,
       };
     } catch (err: any) {
       lastConnectionStatus.connected = false;
       lastConnectionStatus.error = err?.message;
+      const errCode = String(err?.code || err?.errno || 'MYSQL_ERROR');
+      console.error('[MySQL authenticateUser failed]', {
+        code: err?.code,
+        errno: err?.errno,
+        host: currentConfig.host,
+        port: currentConfig.port,
+        database: currentConfig.database,
+        hasUser: Boolean(currentConfig.user),
+      });
+
+      let friendlyMessage = 'Layanan otentikasi database MySQL sedang tidak dapat dijangkau.';
+      if (err?.code === 'ER_ACCESS_DENIED_ERROR' || err?.errno === 1045) {
+        friendlyMessage = 'Akses database MySQL ditolak (periksa MYSQL_USER / MYSQL_PASSWORD di file .env server).';
+      } else if (err?.code === 'ER_BAD_DB_ERROR' || err?.errno === 1049) {
+        friendlyMessage = `Database MySQL '${currentConfig.database}' belum ditemukan di server.`;
+      } else if (err?.code === 'ECONNREFUSED' || err?.code === 'ETIMEDOUT') {
+        friendlyMessage = 'Server MySQL/MariaDB tidak merespons atau belum berjalan di VPS.';
+      } else if (err?.code === 'ER_NO_SUCH_TABLE' || err?.errno === 1146) {
+        friendlyMessage = 'Tabel users belum tersedia di database MySQL (impor schema.sql terlebih dahulu).';
+      } else if (err?.code === 'ER_BAD_FIELD_ERROR' || err?.errno === 1054) {
+        friendlyMessage = 'Struktur kolom tabel users di MySQL belum sesuai dengan skema aplikasi.';
+      }
+
       return {
         success: false,
-        message: 'Layanan otentikasi faskes sedang tidak dapat dijangkau.',
+        message: friendlyMessage,
         source: 'MYSQL',
+        statusCode: 503,
+        errorCode: errCode,
       };
     }
   },

@@ -41,13 +41,15 @@ BEGIN
     UPDATE `users` SET `last_login` = NOW() WHERE `id` = v_user_id;
     
     -- Catat ke security logs
-    INSERT INTO `security_logs` (`id`, `timestamp`, `actor`, `action`, `status`, `details`)
+    INSERT INTO `security_logs` (`id`, `timestamp`, `actor`, `action`, `target_patient_id`, `status`, `ip_address`, `details`)
     VALUES (
       CONCAT('sec-auth-', UNIX_TIMESTAMP(), '-', FLOOR(RAND() * 1000)),
       NOW(),
       CONCAT(v_nama, ' (', v_role, ')'),
       'LOGIN',
+      NULL,
       'SUCCESS',
+      NULL,
       CONCAT('Otentikasi petugas faskes berhasil diverifikasi di MySQL untuk user: ', p_username)
     );
 
@@ -217,13 +219,15 @@ CREATE PROCEDURE `sp_catat_audit_keamanan`(
   IN p_details TEXT
 )
 BEGIN
-  INSERT INTO `security_logs` (`id`, `timestamp`, `actor`, `action`, `status`, `details`)
+  INSERT INTO `security_logs` (`id`, `timestamp`, `actor`, `action`, `target_patient_id`, `status`, `ip_address`, `details`)
   VALUES (
     CONCAT('sec-', UNIX_TIMESTAMP(), '-', FLOOR(RAND() * 1000)),
     NOW(),
     p_actor,
     p_action,
+    NULL,
     'SUCCESS',
+    NULL,
     p_details
   );
 END$$
