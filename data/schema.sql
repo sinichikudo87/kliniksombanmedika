@@ -39,9 +39,15 @@ CREATE TABLE IF NOT EXISTS `faskes_config` (
   `cons_id` VARCHAR(50) NOT NULL,
   `secret_key` VARCHAR(100) NOT NULL,
   `user_key` VARCHAR(100) NOT NULL,
+  `cons_id_pcare` VARCHAR(50) DEFAULT NULL,
+  `secret_key_pcare` VARCHAR(100) DEFAULT NULL,
+  `user_key_pcare` VARCHAR(100) DEFAULT NULL,
+  `cons_id_antrol` VARCHAR(50) DEFAULT NULL,
+  `secret_key_antrol` VARCHAR(100) DEFAULT NULL,
+  `user_key_antrol` VARCHAR(100) DEFAULT NULL,
   `dev_user` VARCHAR(50) DEFAULT NULL,
   `dev_pass` VARCHAR(50) DEFAULT NULL,
-  `environment` ENUM('tester', 'production') DEFAULT 'tester',
+  `environment` ENUM('tester', 'production') DEFAULT 'production',
   `base_url` VARCHAR(255) NOT NULL,
   `is_online` TINYINT(1) NOT NULL DEFAULT 0,
   `updated_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -177,22 +183,39 @@ VALUES
 ON DUPLICATE KEY UPDATE `nama_lengkap` = VALUES(`nama_lengkap`), `role` = VALUES(`role`), `password_hash` = VALUES(`password_hash`);
 
 -- ------------------------------------------------------------------------------
--- SEED DATA AWAL: KONFIGURASI FASKES TPMD DR MACHMUJUR
+-- SEED DATA AWAL: KONFIGURASI FASKES TPMD DR MACHMUJUR (MODE PRODUCTION)
+-- Catatan: Secret Key & User Key dikelola lewat .env / Pengaturan Bridging
 -- ------------------------------------------------------------------------------
-INSERT INTO `faskes_config` (`id`, `kd_faskes`, `nama_faskes`, `cons_id`, `secret_key`, `user_key`, `dev_user`, `dev_pass`, `environment`, `base_url`, `is_online`)
+INSERT INTO `faskes_config` (
+  `id`, `kd_faskes`, `nama_faskes`,
+  `cons_id`, `secret_key`, `user_key`,
+  `cons_id_pcare`, `secret_key_pcare`, `user_key_pcare`,
+  `cons_id_antrol`, `secret_key_antrol`, `user_key_antrol`,
+  `dev_user`, `dev_pass`, `environment`, `base_url`, `is_online`
+)
 VALUES (
   'cfg-default',
   '019U901',
   'KLINIK SOMBAN MEDIKA',
-  '11495',
-  '4xHABA0A84',
-  '4a1a84234ffc19f0c77750cebfa2444e',
-  '0195U091-dev',
-  'Dev1234#',
-  'tester',
-  'https://apijkn-dev.bpjs-kesehatan.go.id/antreanfktp_dev',
+  '24048',
+  '',
+  '',
+  '24048',
+  '',
+  '',
+  '24048',
+  '',
+  '',
+  '',
+  '',
+  'production',
+  'https://apijkn.bpjs-kesehatan.go.id/antreanfktp',
   0
-) ON DUPLICATE KEY UPDATE `kd_faskes` = VALUES(`kd_faskes`), `base_url` = IF(`base_url` LIKE '%vclaim%', 'https://apijkn-dev.bpjs-kesehatan.go.id/antreanfktp_dev', `base_url`);
+) ON DUPLICATE KEY UPDATE
+  `kd_faskes` = VALUES(`kd_faskes`),
+  `cons_id_pcare` = COALESCE(NULLIF(`cons_id_pcare`, ''), VALUES(`cons_id_pcare`)),
+  `cons_id_antrol` = COALESCE(NULLIF(`cons_id_antrol`, ''), VALUES(`cons_id_antrol`)),
+  `base_url` = IF(`base_url` LIKE '%vclaim%', 'https://apijkn.bpjs-kesehatan.go.id/antreanfktp', `base_url`);
 
 -- ------------------------------------------------------------------------------
 -- 7. TABEL MASTER RS RUJUKAN SELURUH INDONESIA (rs_rujukan)

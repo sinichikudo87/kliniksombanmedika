@@ -30,14 +30,29 @@ interface ServerBpjsCredentialsStore {
 const CREDENTIALS_STORE_PATH = path.join(process.cwd(), 'data', 'bpjs-credentials.json');
 
 function getEmptyStore(): ServerBpjsCredentialsStore {
+  const envMode = process.env.BPJS_ENVIRONMENT === 'tester' ? 'tester' : 'production';
   return {
-    environment: 'production',
-    kdFaskes: '019U901',
-    namaFaskes: 'KLINIK SOMBAN MEDIKA',
-    baseUrl: 'https://apijkn.bpjs-kesehatan.go.id/antreanfktp',
+    environment: envMode,
+    kdFaskes: process.env.BPJS_KD_FASKES || '019U901',
+    namaFaskes: process.env.BPJS_NAMA_FASKES || 'KLINIK SOMBAN MEDIKA',
+    baseUrl:
+      process.env.BPJS_BASE_URL ||
+      (envMode === 'production'
+        ? 'https://apijkn.bpjs-kesehatan.go.id/antreanfktp'
+        : 'https://apijkn-dev.bpjs-kesehatan.go.id/antreanfktp_dev'),
     production: {
-      pcare: { consId: '24048', secretKey: '', userKey: '', userPcare: '', passPcare: '' },
-      antrol: { consId: '24048', secretKey: '', userKey: '' },
+      pcare: {
+        consId: process.env.BPJS_PCARE_CONS_ID || '24048',
+        secretKey: process.env.BPJS_PCARE_SECRET_KEY || '',
+        userKey: process.env.BPJS_PCARE_USER_KEY || '',
+        userPcare: process.env.BPJS_PCARE_USER || '',
+        passPcare: process.env.BPJS_PCARE_PASS || '',
+      },
+      antrol: {
+        consId: process.env.BPJS_ANTROL_CONS_ID || '24048',
+        secretKey: process.env.BPJS_ANTROL_SECRET_KEY || '',
+        userKey: process.env.BPJS_ANTROL_USER_KEY || '',
+      },
     },
     tester: {
       pcare: { consId: '11495', secretKey: '', userKey: '', userPcare: '', passPcare: '' },
@@ -60,8 +75,18 @@ export function readServerBpjsCredentialsStore(): ServerBpjsCredentialsStore {
       namaFaskes: parsed?.namaFaskes || fallback.namaFaskes,
       baseUrl: parsed?.baseUrl || fallback.baseUrl,
       production: {
-        pcare: { ...fallback.production.pcare, ...(parsed?.production?.pcare || {}) },
-        antrol: { ...fallback.production.antrol, ...(parsed?.production?.antrol || {}) },
+        pcare: {
+          consId: parsed?.production?.pcare?.consId || fallback.production.pcare.consId,
+          secretKey: parsed?.production?.pcare?.secretKey || fallback.production.pcare.secretKey,
+          userKey: parsed?.production?.pcare?.userKey || fallback.production.pcare.userKey,
+          userPcare: parsed?.production?.pcare?.userPcare || fallback.production.pcare.userPcare,
+          passPcare: parsed?.production?.pcare?.passPcare || fallback.production.pcare.passPcare,
+        },
+        antrol: {
+          consId: parsed?.production?.antrol?.consId || fallback.production.antrol.consId,
+          secretKey: parsed?.production?.antrol?.secretKey || fallback.production.antrol.secretKey,
+          userKey: parsed?.production?.antrol?.userKey || fallback.production.antrol.userKey,
+        },
       },
       tester: {
         pcare: { ...fallback.tester.pcare, ...(parsed?.tester?.pcare || {}) },

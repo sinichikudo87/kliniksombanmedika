@@ -1063,6 +1063,29 @@ const BridgingSettingsModalInner: React.FC<{
                       <p className="text-red-700 text-xs font-sans mt-1">
                         {pingResult.message || 'Gagal menghubungi server BPJS Kesehatan.'}
                       </p>
+                      {!pingResult.details?.isWhitelisted && (
+                        <div className="mt-2 p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-950 font-sans text-[11px] space-y-1">
+                          <p className="font-bold">
+                            Kenapa gagal meski domain sudah di-whitelist BPJS?
+                          </p>
+                          {pingResult.details?.serverOutboundIp && (
+                            <p className="font-mono text-[10.5px] bg-white/80 px-2 py-1 rounded border border-amber-200">
+                              IP Outbound Server Terdeteksi: <strong>{pingResult.details.serverOutboundIp}</strong>
+                            </p>
+                          )}
+                          <ul className="list-disc pl-4 space-y-0.5 text-[10.5px]">
+                            <li>
+                              <strong>Whitelist Domain (WS FKTP)</strong> hanya membuka jalur masuk dari BPJS/Mobile JKN ke server klinik.
+                            </li>
+                            <li>
+                              <strong>Akses Keluar ke apijkn.bpjs-kesehatan.go.id</strong> dicek berdasarkan <strong>IP Publik IPv4 Server</strong>, bukan domain — dan firewall BPJS umumnya memblokir IP VPS luar negeri maupun IP Cloud Run.
+                            </li>
+                            <li>
+                              Pastikan tim IT/BPJS Cabang me-whitelist <strong>IP Publik IPv4 Server Indonesia</strong> tempat aplikasi dijalankan untuk layanan <strong>PCare &amp; Antrean FKTP Production</strong>.
+                            </li>
+                          </ul>
+                        </div>
+                      )}
                     </div>
                   )}
 

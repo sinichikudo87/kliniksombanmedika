@@ -18,6 +18,30 @@ import {
   verifySameOriginCsrf,
 } from '@/lib/server-auth';
 
+let cachedOutboundIp: { ip: string; fetchedAt: number } | null = null;
+
+async function detectServerOutboundIp(): Promise<string | null> {
+  const now = Date.now();
+  if (cachedOutboundIp && now - cachedOutboundIp.fetchedAt < 10 * 60 * 1000) {
+    return cachedOutboundIp.ip;
+  }
+  try {
+    const res = await fetch('https://api.ipify.org?format=json', {
+      signal: AbortSignal.timeout(1500),
+    });
+    if (!res.ok) return null;
+    const json = await res.json().catch(() => null);
+    const ip = typeof json?.ip === 'string' ? json.ip.trim() : '';
+    if (ip) {
+      cachedOutboundIp = { ip, fetchedAt: now };
+      return ip;
+    }
+  } catch {
+    // Ignore outbound IP lookup failures
+  }
+  return null;
+}
+
 function getTodayWibYYYYMMDD(): string {
   return new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' });
 }
@@ -373,6 +397,7 @@ export async function POST(req: NextRequest) {
           ? 401
           : 503;
 
+      let serverOutboundIp: string | null = null;
       let diagnosticMessage = '';
       if (isGatewayReached) {
         if (bpjsErrMsg.toLowerCase().includes('not registered for this service') || effectiveErrorCode === 401) {
@@ -381,7 +406,9 @@ export async function POST(req: NextRequest) {
           diagnosticMessage = `Server BPJS (${lastTestedUrl}) merespons HTTP ${lastHttpStatus} (Kode BPJS ${effectiveErrorCode})${bpjsErrMsg ? `: ${bpjsErrMsg}` : ''}. Periksa Cons ID, Secret Key, User Key, atau header otorisasi.`;
         }
       } else {
-        diagnosticMessage = `Koneksi ke ${lastTestedUrl} timeout (${lastNetworkError || 'TCP Timeout'}). Firewall BPJS Kesehatan hanya menerima request dari IP server/VPS faskes yang sudah di-whitelist — bukan IP pratinjau cloud (Cloud Run).`;
+        serverOutboundIp = await detectServerOutboundIp();
+        const ipInfo = serverOutboundIp ? ` (IP Outbound Server saat ini: ${serverOutboundIp})` : '';
+        diagnosticMessage = `Koneksi ke ${lastTestedUrl} timeout (${lastNetworkError || 'TCP Timeout'})${ipInfo}. Whitelist DOMAIN di BPJS hanya untuk jalur masuk (Mobile JKN -> WS FKTP klinik). Untuk jalur keluar ke apijkn.bpjs-kesehatan.go.id, firewall BPJS hanya membuka akses berdasarkan IP Publik IPv4 Server Indonesia yang sudah di-whitelist — bukan nama domain, bukan IP pratinjau Cloud Run, dan umumnya memblokir VPS ber-IP luar negeri.`;
       }
 
       const bpjsMeta = {
@@ -399,6 +426,7 @@ export async function POST(req: NextRequest) {
         httpStatus: lastHttpStatus || 503,
         bpjsMetaCode: !Number.isNaN(bpjsCodeNum) ? bpjsCodeNum : undefined,
         networkError: lastNetworkError || undefined,
+        serverOutboundIp: serverOutboundIp || undefined,
         bpjsRawResponse: lastBpjsData || undefined,
         environment: envType,
         mode: envModeText,
